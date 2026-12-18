@@ -619,7 +619,7 @@ b2_c1, b2_c2, b2_c3, b2_c4, b2_c5, b2_c6, b2_c7 = st.columns(7)
 
 with b2_c1:
     avail_opr = sorted(list(set(["Y", "N"]).union(set(str(o) for o in df_admin["OPR_FLG"].dropna().unique() if str(o).strip()))))
-    sel_opr = render_excel_autofilter_popover("5. OPR_FLAG", avail_opr, "af_opr", default_selected=["Y", "N"])
+    sel_opr = render_excel_autofilter_popover("5. OPR_FLAG", avail_opr, "af_opr", default_selected=["Y"])
 
 with b2_c2:
     avail_tariff = sorted([str(t) for t in df_admin["TARIFF_CATEGORY"].dropna().unique() if str(t).strip()])
