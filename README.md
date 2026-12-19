@@ -48,20 +48,38 @@ python -m streamlit run app.py --server.port 8503
 ```
 Open `http://localhost:8503` in your web browser.
 
+### 3. Standalone CMD Script (Rule #13)
+Run independently from Windows CMD (exports both styled Summary `.xlsx` and Detailed List `.xlsx`/`.csv`/`.csv.gz` with `[PARITY OK]` validation):
+```powershell
+python open_access_analysis_standalone.py
+python open_access_analysis_standalone.py --data-dir "D:\Master Data\102026" --admin-level circle --format auto
+python open_access_analysis_standalone.py --mode full --data-dir "D:\Master Data\102026" --force-refresh
+```
+
+### 4. Automated Compliance Tests (Rule #10)
+```powershell
+python -m unittest discover -s tests -v
+```
+
 ---
 
 ## 📁 Repository Structure
 
 ```
 d:\AG Project\Open Access\
-├── app.py                             # Streamlit interactive application
-├── duckdb_oa_engine.py                # Vectorized DuckDB extraction & caching engine
-├── open_access_schema.py              # Authentic schema, period parser, and derived columns
-├── requirements.txt                   # Project dependencies
-├── run_dashboard.bat                  # One-click startup launcher
-├── README.md                          # Project documentation
-├── .gitignore                         # Git ignore configuration
+├── config.py                              # Centralized env-overridable config & thresholds (Rule #9)
+├── app.py                                 # Streamlit interactive dashboard (Rules #6, #7, #8, #12)
+├── duckdb_oa_engine.py                    # DuckDB SQL engine, omnidirectional filters & tiered exports (Rules #12, #13.9, #14)
+├── open_access_schema.py                  # Authentic schema, period parser, Indian formatter & derived columns
+├── open_access_analysis_standalone.py     # Portable standalone CMD script with dual exports (Rule #13)
+├── requirements.txt                       # Project dependencies
+├── run_dashboard.bat                      # One-click startup launcher
+├── README.md                              # Project documentation
+├── .gitignore                             # Git ignore configuration
+├── .gemini/rules/global.md                # Synchronized Universal Agent Rules (Rule #5)
+├── tests/
+│   └── test_global_rules_compliance.py    # Automated validation & reconciliation suite (Rule #10)
 └── docs/
-    ├── SRS.md                         # Software Requirements Specification
-    └── TECHNICAL_DESIGN_AND_MANUAL.md # Technical Design & Operating Manual
+    ├── SRS.md                             # Software Requirements Specification
+    └── TECHNICAL_DESIGN_AND_MANUAL.md     # Technical Design & Operating Manual
 ```

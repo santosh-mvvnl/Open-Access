@@ -1,0 +1,1074 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""
+Open Access Consumers & Billing Revenue Analysis — Standalone CMD Script.
+Self-contained, portable, zero project-module dependencies.
+
+Usage (Windows CMD / PowerShell):
+    python open_access_analysis_standalone.py
+    python open_access_analysis_standalone.py --data-dir "D:\Master Data\102026" --admin-level circle
+    python open_access_analysis_standalone.py --discom MVVNL,PVVNL --opr-flag Y --format auto
+    python open_access_analysis_standalone.py --mode full --data-dir "D:\Master Data\102026" --format xlsx
+
+Complies with Universal Agent Rules (global.md):
+- Rule #4:  Strict Zero Synthetic Data Policy (pure authentic portal data)
+- Rule #6:  Strict 1:1 Summary-to-List Count Parity ([PARITY OK] / [PARITY MISMATCH])
+- Rule #8:  Indian Number Formatting (en-IN comma grouping & Excel #,##,##0 / #,##,##0.00)
+- Rule #9:  Configurable paths, env vars, and thresholds (zero hard-coded secrets)
+- Rule #13: Standalone portable CMD script exporting BOTH Summary & Detailed List files
+            with auto-format thresholds, native DuckDB COPY CSV, and tiered styled/streaming Excel
+- Rule #14: DuckDB as the default database and SQL query engine (ZSTD Parquet caching)
+"""
+
+import argparse
+import glob
+import math
+import os
+import re
+import sys
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# ----------------- DEPENDENCY CHECK (RULE #13.4) -----------------
+_MISSING_DEPS: List[str] = []
+for _pkg in ("duckdb", "pandas", "numpy", "openpyxl"):
+    try:
+        __import__(_pkg)
+    except ImportError:
+        _MISSING_DEPS.append(_pkg)
+
+if _MISSING_DEPS:
+    sys.stderr.write(
+        "[ERROR] Missing required Python package(s): " + ", ".join(_MISSING_DEPS) + "\n"
+        "Please install them via Windows CMD:\n"
+        "    pip install " + " ".join(_MISSING_DEPS) + "\n"
+    )
+    sys.exit(1)
+
+import duckdb
+import numpy as np
+import openpyxl
+import pandas as pd
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+# ----------------- CONFIGURABLE DEFAULTS (ENV-OVERRIDABLE, RULE #9 & #13.9) -----------------
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_MASTER_DATA_DIR = os.environ.get("OA_MASTER_DATA_DIR", r"D:\Master Data\102026")
+DEFAULT_MAPPING_PATH = os.environ.get(
+    "OA_DIVISION_MAPPING_PATH",
+    r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx",
+)
+DEFAULT_CACHE_DIR = os.environ.get("OA_CACHE_DIR", os.path.join(SCRIPT_DIR, "data_cache"))
+DEFAULT_OUTPUT_DIR = os.environ.get("OA_OUTPUT_DIR", os.path.join(SCRIPT_DIR, "output"))
+
+DUCKDB_THREADS = int(os.environ.get("OA_DUCKDB_THREADS", max(1, os.cpu_count() or 4)))
+PARQUET_COMPRESSION = os.environ.get("OA_PARQUET_COMPRESSION", "ZSTD")
+MIN_ARCHIVE_BYTES = int(os.environ.get("OA_MIN_ARCHIVE_BYTES", 500))
+OA_SUBSTRING = os.environ.get("OA_CONFIG_SUBSTRING", "OA")
+SMART_METER_SUBSTRING = os.environ.get("SMART_METER_SUBSTRING", "MD")
+
+AUTO_EXCEL_MAX_ROWS = int(os.environ.get("AUTO_EXCEL_MAX_ROWS", 100_000))
+AUTO_EXCEL_MAX_CELLS = int(os.environ.get("AUTO_EXCEL_MAX_CELLS", 5_000_000))
+STYLED_EXCEL_MAX_ROWS = int(os.environ.get("STYLED_EXCEL_MAX_ROWS", 10_000))
+EXCEL_MAX_DATA_ROWS = 1_048_575
+EXPORT_STREAM_BATCH_SIZE = int(os.environ.get("EXPORT_STREAM_BATCH_SIZE", 50_000))
+
+EXCEL_INT_FORMAT = "#,##,##0"
+EXCEL_FLOAT_FORMAT = "#,##,##0.00"
+EXCEL_THEME = {
+    "header_fill": "1E3A8A",
+    "header_font": "FFFFFF",
+    "border_color": "D1D5DB",
+    "subtotal_fill": "F1F5F9",
+    "subtotal_font": "1E293B",
+    "grand_total_fill": "CBD5E1",
+    "grand_total_font": "0F172A",
+}
+
+DISCOMS = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
+MONTH_NAMES = {
+    "01": "January", "02": "February", "03": "March", "04": "April",
+    "05": "May", "06": "June", "07": "July", "08": "August",
+    "09": "September", "10": "October", "11": "November", "12": "December",
+}
+MONTH_SHORT_TO_NUM = {
+    "JAN": "01", "FEB": "02", "MAR": "03", "APR": "04",
+    "MAY": "05", "JUN": "06", "JUL": "07", "AUG": "08",
+    "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12",
+}
+NUM_TO_MONTH_SHORT = {v: k for k, v in MONTH_SHORT_TO_NUM.items()}
+NUMERIC_METRIC_COLUMNS = [
+    "CONSUMPTION_CURR_MNTH", "CURRENT_ASSESSMENT", "CA_EX_SUBS",
+    "TOTAL_PAY_AMT", "TOTAL_OUTSTANDING", "BILLED_AMOUNT", "ARREAR",
+]
+HIERARCHY_LEVEL_CHAINS = {
+    "DISCOM": ["DISCOM"],
+    "ZONE_NAME": ["DISCOM", "ZONE_NAME"],
+    "CIRCLE_NAME": ["DISCOM", "ZONE_NAME", "CIRCLE_NAME"],
+    "DIVISION_NAME": ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"],
+}
+ADMIN_CLI_MAP = {
+    "discom": "DISCOM",
+    "zone": "ZONE_NAME",
+    "circle": "CIRCLE_NAME",
+    "division": "DIVISION_NAME",
+}
+COLUMN_PRESETS = {
+    "executive": [
+        "DISCOM_ACCT_ID", "ACCT_ID", "NAME", "DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME",
+        "SUPPLY_TYPE", "TARIFF_CATEGORY", "LOAD", "LOAD_UNIT", "LOAD_KW", "LOAD_RANGE",
+        "OPR_FLG", "BILLED_FLAG", "PAID_FLAG", "LAST_BILL_DATE",
+        "CONSUMPTION_CURR_MNTH", "CURRENT_ASSESSMENT", "CA_EX_SUBS",
+        "TOTAL_PAY_AMT", "TOTAL_OUTSTANDING", "MTR_CONFIG_TY_CD", "OA_CONFIG", "SMART_METER_FLAG",
+    ],
+    "billing": [
+        "DISCOM_ACCT_ID", "ACCT_ID", "NAME", "DISCOM", "DIVISION_NAME", "SUPPLY_TYPE", "TARIFF_CATEGORY",
+        "LAST_BILL_DATE", "BILLED_FLAG", "CONSUMPTION_CURR_MNTH", "BILLED_AMOUNT",
+        "CURRENT_ASSESSMENT", "CA_EX_SUBS", "ENERGY_AMT", "NON_ENERGY_AMT",
+        "PAY_AMT", "TOTAL_PAY_AMT", "PAID_FLAG", "PAY_DATE", "TOTAL_OUTSTANDING", "ARREAR",
+    ],
+    "technical": [
+        "DISCOM_ACCT_ID", "ACCT_ID", "NAME", "DISCOM", "DIVISION_NAME", "LOAD", "LOAD_UNIT", "LOAD_KW", "LOAD_RANGE",
+        "SERIAL_NBR", "MTR_MAKE", "MTR_TYPE_CD", "MTR_CONFIG_TY_CD", "OA_CONFIG",
+        "CMPRESYS_CODE", "SMART_METER_FLAG", "OPENING_READING_KWH", "CLOSING_READING_KWH",
+        "CONSUMPTION_CURR_MNTH", "POWER_FACTOR", "METER_READ_REMARK",
+    ],
+}
+
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
+
+
+# ----------------- FORMATTING & SCHEMA UTILITIES -----------------
+def format_in(val: Any, decimals: int = 0, prefix: str = "") -> str:
+    """Indian comma-grouping number formatter (Rule #8)."""
+    if val is None or isinstance(val, bool):
+        return "-"
+    try:
+        if pd.isna(val) or val == "":
+            return "-"
+    except (ValueError, TypeError):
+        pass
+    try:
+        num = float(val)
+    except (ValueError, TypeError):
+        return str(val)
+    if math.isnan(num) or math.isinf(num):
+        return "-"
+    is_neg = num < 0
+    num = abs(num)
+    if decimals > 0:
+        integer_part, decimal_part = f"{num:.{decimals}f}".split(".")
+        dec_suffix = "." + decimal_part
+    else:
+        integer_part = str(int(round(num)))
+        dec_suffix = ""
+    if len(integer_part) <= 3:
+        res = integer_part
+    else:
+        last3 = integer_part[-3:]
+        rem = integer_part[:-3]
+        groups = []
+        while len(rem) > 2:
+            groups.insert(0, rem[-2:])
+            rem = rem[:-2]
+        if rem:
+            groups.insert(0, rem)
+        res = ",".join(groups) + "," + last3
+    return f"{'-' if is_neg else ''}{prefix}{res}{dec_suffix}"
+
+
+def parse_folder_period(folder_path: str) -> Dict[str, str]:
+    folder_name = os.path.basename(os.path.normpath(folder_path)).strip() if folder_path else ""
+    raw = "".join(re.findall(r"\d+", folder_name))
+    m_str, y_str = (raw[:2], raw[-4:]) if len(raw) >= 6 else ("10", "2026")
+    m_int = int(m_str) if m_str.isdigit() and 1 <= int(m_str) <= 12 else 10
+    m_pad = f"{m_int:02d}"
+    return {"month": m_pad, "year": y_str, "month_name": MONTH_NAMES.get(m_pad, "Unknown"), "display": f"{MONTH_NAMES.get(m_pad, 'Unknown')} {y_str}"}
+
+
+def load_division_mapping(mapping_path: str) -> Dict[str, Dict[str, str]]:
+    div_map: Dict[str, Dict[str, str]] = {}
+    if not mapping_path or not os.path.exists(mapping_path):
+        return div_map
+    try:
+        df1 = pd.read_excel(mapping_path, sheet_name="Major Divisions")
+        for _, row in df1.iterrows():
+            code = str(row.get("Div_Code", "")).strip().upper()
+            if code and code != "NAN":
+                div_map[code] = {
+                    "DIVISION_NAME": str(row.get("Division Name", "")).strip(),
+                    "CIRCLE_NAME": str(row.get("Circle Name", "")).strip(),
+                    "ZONE_NAME": str(row.get("Zone Name", "")).strip(),
+                    "DISCOM": str(row.get("DISCOM", "")).strip().upper(),
+                    "DISTRICT": str(row.get("District", "")).strip(),
+                }
+    except Exception as e:
+        print(f"[WARN] Could not load 'Major Divisions' sheet from mapping file: {e}")
+    try:
+        xl = pd.ExcelFile(mapping_path)
+        for s in xl.sheet_names:
+            if s == "Major Divisions":
+                continue
+            try:
+                df = xl.parse(s)
+                for _, row in df.iterrows():
+                    code = str(row.get("Div_Code", row.get("DIV_CODE", ""))).strip().upper()
+                    if code and code != "NAN" and code not in div_map:
+                        div_map[code] = {
+                            "DIVISION_NAME": str(row.get("Division Name", row.get("DIVISION_NAME", ""))).strip(),
+                            "CIRCLE_NAME": str(row.get("Circle Name", row.get("CIRCLE_NAME", ""))).strip(),
+                            "ZONE_NAME": str(row.get("Zone Name", row.get("ZONE_NAME", ""))).strip(),
+                            "DISCOM": str(row.get("DISCOM", "")).strip().upper(),
+                            "DISTRICT": str(row.get("District", row.get("DISTRICT", ""))).strip(),
+                        }
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return div_map
+
+
+def derive_billed_flag(val: Any, master_month: str, master_year: str) -> str:
+    if val is None or pd.isna(val):
+        return "Unbilled"
+    s = str(val).strip().upper()
+    if not s or s in ("-", "NAN", "NULL", "NONE"):
+        return "Unbilled"
+    m_num = f"{int(master_month):02d}"
+    m_short = NUM_TO_MONTH_SHORT.get(m_num, "")
+    y_full = str(master_year).strip()
+    y_short = y_full[-2:]
+    m1 = re.search(r"(\d{1,2})[-/ ]([A-Z]{3})[-/ ](\d{2,4})", s)
+    if m1:
+        yr_ok = (m1.group(3) == y_short) if len(m1.group(3)) == 2 else (m1.group(3) == y_full)
+        return "Billed" if (m1.group(2) == m_short and yr_ok) else "Unbilled"
+    m2 = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m2:
+        return "Billed" if (m2.group(1) == y_full and f"{int(m2.group(2)):02d}" == m_num) else "Unbilled"
+    m3 = re.search(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
+    if m3:
+        return "Billed" if (m3.group(3) == y_full and f"{int(m3.group(2)):02d}" == m_num) else "Unbilled"
+    return "Unbilled"
+
+
+def derive_paid_flag(val: Any) -> str:
+    try:
+        return "Paid" if (val is not None and not pd.isna(val) and float(val) > 0) else "Unpaid"
+    except (ValueError, TypeError):
+        return "Unpaid"
+
+
+def derive_tariff_category(val: Any) -> str:
+    if val is None or pd.isna(val):
+        return "Unknown"
+    st = str(val).strip().upper()
+    if not st:
+        return "Unknown"
+    if st.startswith("10") and len(st) == 3:
+        return "LMV-10"
+    if st.startswith("11") and len(st) == 3:
+        return "LMV-11"
+    if st.startswith("1") and len(st) == 2 and st.isdigit():
+        return "LMV-1"
+    for d in ("2", "3", "4", "5", "6", "7", "8", "9"):
+        if st.startswith(d):
+            return f"LMV-{d}"
+    for h in ("1", "2", "3", "4"):
+        if st.startswith(f"H{h}"):
+            return f"HV-{h}"
+    return "Unknown"
+
+
+def convert_load_kw_and_range(load_val: Any, unit_val: Any) -> Tuple[Optional[int], str]:
+    if load_val is None or pd.isna(load_val) or unit_val is None or pd.isna(unit_val):
+        return None, "Unknown/Invalid"
+    try:
+        raw = float(load_val)
+    except (ValueError, TypeError):
+        return None, "Unknown/Invalid"
+    if raw <= 0:
+        return None, "Unknown/Invalid"
+    unit = str(unit_val).strip().upper()
+    ceil_orig = math.ceil(raw)
+    if unit == "KW":
+        conv = float(ceil_orig)
+    elif unit == "KVA":
+        conv = ceil_orig * 0.9
+    elif unit == "BHP":
+        conv = ceil_orig * 0.746
+    else:
+        return None, "Unknown/Invalid"
+    kw = math.ceil(conv)
+    if 1 <= kw <= 4:
+        rng = "1-4 KW"
+    elif 5 <= kw <= 9:
+        rng = "5-9 KW"
+    elif 10 <= kw <= 24:
+        rng = "10-24 KW"
+    elif 25 <= kw <= 50:
+        rng = "25-50 KW"
+    elif kw > 50:
+        rng = "Above 50 KW"
+    else:
+        rng = "Unknown/Invalid"
+    return kw, rng
+
+
+# ----------------- DUCKDB HELPERS -----------------
+def create_con() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(database=":memory:")
+    con.execute("SET preserve_insertion_order = false;")
+    con.execute(f"SET threads TO {DUCKDB_THREADS};")
+    return con
+
+
+def _sql_lit(val: str) -> str:
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def _sql_ident(ident: str) -> str:
+    return '"' + str(ident).replace('"', '""') + '"'
+
+
+def _escape_params_single_pass(sql: str, params: List[Any]) -> str:
+    if not params:
+        return sql
+    it = iter(params)
+
+    def _fmt(v: Any) -> str:
+        if v is None:
+            return "NULL"
+        if isinstance(v, bool):
+            return "TRUE" if v else "FALSE"
+        if isinstance(v, (int, np.integer)):
+            return str(int(v))
+        if isinstance(v, (float, np.floating)):
+            return str(float(v)) if math.isfinite(float(v)) else "NULL"
+        return _sql_lit(str(v))
+
+    return re.sub(r"\?", lambda _: _fmt(next(it)), sql)
+
+
+def sanitize_excel_value(val: Any) -> Any:
+    return _ILLEGAL_XML_RE.sub("", val) if isinstance(val, str) else val
+
+
+def sanitize_sheet_name(name: str, default: str = "Sheet1") -> str:
+    cleaned = re.sub(r"[:\\/?*\[\]]", "_", str(name or "").strip())[:31].strip()
+    return cleaned or default
+
+
+def build_billed_flag_sql(col_name: str, master_month: str, master_year: str) -> str:
+    m_num = f"{int(master_month):02d}"
+    m_short = NUM_TO_MONTH_SHORT.get(m_num, "OCT")
+    y_full = str(master_year).strip()
+    y_short = y_full[-2:]
+    col = f"UPPER(TRIM(COALESCE({_sql_ident(col_name)}, '')))"
+    return (
+        f"(regexp_matches({col}, '[0-9]{{1,2}}[-/ ]{m_short}[-/ ]({y_full}|{y_short})([^0-9]|$)')"
+        f" OR regexp_matches({col}, '^{y_full}[-/]0?{int(m_num)}[-/][0-9]{{1,2}}([^0-9]|$)')"
+        f" OR regexp_matches({col}, '^[0-9]{{1,2}}[-/]0?{int(m_num)}[-/]{y_full}([^0-9]|$)'))"
+    )
+
+
+def discover_master_files(base_dir: str) -> pd.DataFrame:
+    if not base_dir or not os.path.exists(base_dir):
+        return pd.DataFrame()
+    files = sorted(set(glob.glob(os.path.join(base_dir, "*", "*.csv.gz")) + glob.glob(os.path.join(base_dir, "*.csv.gz"))))
+    discom_lookup = {d.upper(): d for d in DISCOMS}
+    rows = []
+    for f in files:
+        try:
+            if os.path.getsize(f) < MIN_ARCHIVE_BYTES:
+                continue
+        except OSError:
+            continue
+        fname = os.path.basename(f)
+        parent = os.path.basename(os.path.dirname(f)).upper()
+        m = re.search(r"(DIV\d+)", fname, re.IGNORECASE)
+        div_code = m.group(1).upper() if m else ""
+        discom = discom_lookup.get(parent, "")
+        if not discom:
+            if div_code.startswith("DIV1"):
+                discom = "PVVNL"
+            elif div_code.startswith("DIV2"):
+                discom = "DVVNL"
+            elif div_code.startswith("DIV3"):
+                discom = "MVVNL"
+            elif div_code.startswith("DIV4"):
+                discom = "PuVVNL"
+            elif div_code.startswith("DIV5"):
+                discom = "KESCO"
+            else:
+                discom = "OTHER"
+        rows.append({"filepath": f.replace("\\", "/"), "discom": discom, "div_code": div_code})
+    return pd.DataFrame(rows)
+
+
+def enrich_dataframe(df: pd.DataFrame, master_month: str, master_year: str, div_map: Dict[str, Dict[str, str]]) -> pd.DataFrame:
+    if df.empty:
+        return df
+    df = df.copy()
+    df.columns = [c.strip().upper() for c in df.columns]
+    div_codes = df["DIV_CODE"].astype(str).str.strip().str.upper() if "DIV_CODE" in df.columns else pd.Series([""] * len(df), index=df.index)
+    m_div, m_cir, m_zone, m_disc, m_dist = [], [], [], [], []
+    for dc in div_codes:
+        meta = div_map.get(dc, {})
+        m_div.append(meta.get("DIVISION_NAME", dc or "Unmapped"))
+        m_cir.append(meta.get("CIRCLE_NAME", "Unmapped"))
+        m_zone.append(meta.get("ZONE_NAME", "Unmapped"))
+        disc = meta.get("DISCOM", "")
+        if not disc or disc == "NAN":
+            disc = (
+                "PVVNL" if dc.startswith("DIV1") else
+                "DVVNL" if dc.startswith("DIV2") else
+                "MVVNL" if dc.startswith("DIV3") else
+                "PuVVNL" if dc.startswith("DIV4") else
+                "KESCO" if dc.startswith("DIV5") else "OTHER"
+            )
+        m_disc.append(disc)
+        m_dist.append(meta.get("DISTRICT", ""))
+    df["DIVISION_NAME"], df["CIRCLE_NAME"], df["ZONE_NAME"], df["DISCOM"], df["DISTRICT"] = m_div, m_cir, m_zone, m_disc, m_dist
+    df["DISCOM_ACCT_ID"] = (
+        [
+            f"{str(d).strip().upper()}_{str(a).strip()}"
+            if a is not None and not pd.isna(a) and str(a).strip() and str(a).strip().upper() not in ("-", "NAN", "NULL", "NONE")
+            else ""
+            for d, a in zip(df["DISCOM"], df["ACCT_ID"])
+        ]
+        if "ACCT_ID" in df.columns else ""
+    )
+    df["BILLED_FLAG"] = [derive_billed_flag(v, master_month, master_year) for v in df["LAST_BILL_DATE"]] if "LAST_BILL_DATE" in df.columns else "Unbilled"
+    df["PAID_FLAG"] = [derive_paid_flag(v) for v in df["TOTAL_PAY_AMT"]] if "TOTAL_PAY_AMT" in df.columns else "Unpaid"
+    df["TARIFF_CATEGORY"] = [derive_tariff_category(v) for v in df["SUPPLY_TYPE"]] if "SUPPLY_TYPE" in df.columns else "Unknown"
+    df["OA_CONFIG"] = [
+        "YES" if (v is not None and not pd.isna(v) and OA_SUBSTRING.upper() in str(v).strip().upper()) else "NO"
+        for v in df["MTR_CONFIG_TY_CD"]
+    ] if "MTR_CONFIG_TY_CD" in df.columns else "NO"
+    smart_col = next((c for c in ("CMPRESYS_CODE", "CMPRESYS_CD", "PRESYS_CD") if c in df.columns), None)
+    df["SMART_METER_FLAG"] = [
+        "YES" if (v is not None and not pd.isna(v) and SMART_METER_SUBSTRING.upper() in str(v).strip().upper()) else "NO"
+        for v in df[smart_col]
+    ] if smart_col else "NO"
+    if "LOAD" in df.columns and "LOAD_UNIT" in df.columns:
+        pairs = [convert_load_kw_and_range(lv, uv) for lv, uv in zip(df["LOAD"], df["LOAD_UNIT"])]
+        df["LOAD_KW"] = [p[0] for p in pairs]
+        df["LOAD_RANGE"] = [p[1] for p in pairs]
+    else:
+        df["LOAD_KW"], df["LOAD_RANGE"] = None, "Unknown/Invalid"
+    for nf in NUMERIC_METRIC_COLUMNS:
+        if nf in df.columns:
+            df[nf] = pd.to_numeric(df[nf], errors="coerce").fillna(0.0)
+    return df
+
+
+def save_parquet_duckdb(df: pd.DataFrame, path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    con = create_con()
+    try:
+        con.register("_pq_src", df)
+        con.execute(
+            f"COPY (SELECT * FROM _pq_src) TO {_sql_lit(path.replace(os.sep, '/'))} "
+            f"(FORMAT PARQUET, COMPRESSION {PARQUET_COMPRESSION.upper()})"
+        )
+    finally:
+        con.close()
+
+
+def load_or_build_parquet(
+    mode: str,
+    data_dir: str,
+    mapping_path: str,
+    cache_dir: str,
+    month: str,
+    year: str,
+    force_refresh: bool = False,
+    explicit_parquet: Optional[str] = None,
+) -> str:
+    if explicit_parquet:
+        if not os.path.exists(explicit_parquet):
+            raise FileNotFoundError(f"Parquet file not found: {explicit_parquet}")
+        return explicit_parquet
+
+    os.makedirs(cache_dir, exist_ok=True)
+    folder_name = os.path.basename(os.path.normpath(data_dir)).strip()
+    pq_name = f"{folder_name}_oa_dataset.parquet" if mode == "oa" else f"{folder_name}_full_master_summary.parquet"
+    cache_path = os.path.join(cache_dir, pq_name)
+
+    if os.path.exists(cache_path) and not force_refresh:
+        print(f"[CACHE] Using existing DuckDB Parquet cache: {cache_path}")
+        return cache_path
+
+    if not os.path.exists(data_dir):
+        raise FileNotFoundError(f"Master data directory not found: {data_dir}")
+
+    cat = discover_master_files(data_dir)
+    if cat.empty:
+        raise RuntimeError(f"No valid .csv.gz master archives found in {data_dir}")
+
+    div_map = load_division_mapping(mapping_path)
+    frames: List[pd.DataFrame] = []
+    oa_pat = f"%{OA_SUBSTRING.upper()}%"
+    sm_pat = f"%{SMART_METER_SUBSTRING.upper()}%"
+    billed_sql = build_billed_flag_sql("LAST_BILL_DATE", month, year)
+
+    for discom, grp in cat.groupby("discom"):
+        flist = grp["filepath"].tolist()
+        print(f"[INGEST] Processing {discom} ({len(flist)} archives)...")
+        con = create_con()
+        try:
+            if mode == "oa":
+                df_d = con.execute(
+                    "SELECT * FROM read_csv_auto(?, all_varchar=true) "
+                    "WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?",
+                    [flist, oa_pat],
+                ).df()
+                if not df_d.empty:
+                    frames.append(df_d)
+            else:
+                cols = [str(r[0]).upper() for r in con.execute("DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true) LIMIT 0", [flist[0]]).fetchall()]
+                sm_col = next((c for c in ("CMPRESYS_CODE", "CMPRESYS_CD", "PRESYS_CD") if c in cols), None)
+                sm_expr = f"CASE WHEN UPPER(COALESCE({_sql_ident(sm_col)}, '')) LIKE ? THEN 1 ELSE 0 END" if sm_col else "0"
+                params = [oa_pat] + ([sm_pat] if sm_col else []) + [flist]
+                df_d = con.execute(
+                    f"""
+                    SELECT
+                        DIV_CODE,
+                        COUNT(*) AS total_consumers,
+                        SUM(CASE WHEN {billed_sql} THEN 1 ELSE 0 END) AS billed_consumers,
+                        SUM(COALESCE(TRY_CAST(CONSUMPTION_CURR_MNTH AS DOUBLE), 0.0)) AS sold_units_kwh,
+                        SUM(COALESCE(TRY_CAST(CURRENT_ASSESSMENT AS DOUBLE), 0.0)) AS current_assessment,
+                        SUM(COALESCE(TRY_CAST(CA_EX_SUBS AS DOUBLE), 0.0)) AS ca_ex_subs,
+                        SUM(CASE WHEN COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0) > 0 THEN 1 ELSE 0 END) AS payment_count,
+                        SUM(COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0)) AS payment_amount,
+                        SUM(COALESCE(TRY_CAST(TOTAL_OUTSTANDING AS DOUBLE), 0.0)) AS total_outstanding,
+                        SUM(CASE WHEN UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ? THEN 1 ELSE 0 END) AS oa_consumers,
+                        SUM({sm_expr}) AS smart_meter_consumers
+                    FROM read_csv_auto(?, all_varchar=true)
+                    GROUP BY DIV_CODE
+                    """,
+                    params,
+                ).df()
+                df_d["DISCOM"] = discom
+                frames.append(df_d)
+        finally:
+            con.close()
+
+    if not frames:
+        raise RuntimeError("No qualifying records extracted from source archives.")
+
+    combined = pd.concat(frames, ignore_index=True)
+    if mode == "oa":
+        combined = enrich_dataframe(combined, month, year, div_map)
+    else:
+        combined["unbilled_consumers"] = (combined["total_consumers"] - combined["billed_consumers"]).clip(lower=0)
+        combined["ZONE_NAME"] = [div_map.get(str(d).strip().upper(), {}).get("ZONE_NAME", "Unmapped") for d in combined["DIV_CODE"]]
+        combined["CIRCLE_NAME"] = [div_map.get(str(d).strip().upper(), {}).get("CIRCLE_NAME", "Unmapped") for d in combined["DIV_CODE"]]
+        combined["DIVISION_NAME"] = [div_map.get(str(d).strip().upper(), {}).get("DIVISION_NAME", str(d)) for d in combined["DIV_CODE"]]
+        combined["MASTER_PERIOD"] = f"{int(month):02d}{year}"
+
+    save_parquet_duckdb(combined, cache_path)
+    print(f"[CACHE] Saved ZSTD Parquet cache: {cache_path}")
+    return cache_path
+
+
+# ----------------- ANALYTICAL & SUMMARY FUNCTIONS -----------------
+def build_where_clause(filter_map: Dict[str, List[str]], avail_cols: List[str]) -> Tuple[str, List[Any]]:
+    col_set = set(avail_cols)
+    clauses: List[str] = []
+    params: List[Any] = []
+    for col, vals in filter_map.items():
+        if not vals:
+            continue
+        if col not in col_set:
+            print(f"[WARN] Filter column '{col}' not present in active dataset; skipped.")
+            continue
+        placeholders = ", ".join(["?"] * len(vals))
+        clauses.append(f"UPPER(TRIM(CAST(COALESCE({_sql_ident(col)}, '') AS VARCHAR))) IN ({placeholders})")
+        params.extend([v.strip().upper() for v in vals])
+    return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+
+def compute_kpi(df: pd.DataFrame) -> Dict[str, Any]:
+    if df.empty:
+        return {k: 0 if "count" in k or "consumers" in k else 0.0 for k in (
+            "total_consumers", "billed_consumers", "unbilled_consumers", "billing_ratio",
+            "sold_units_kwh", "sold_units_mu", "current_assessment", "ca_ex_subs",
+            "payment_count", "payment_amount", "total_outstanding",
+        )}
+    con = create_con()
+    try:
+        con.register("_k", df)
+        cols = set(df.columns)
+        if "total_consumers" in cols:
+            r = con.execute("""
+                SELECT COALESCE(SUM(total_consumers),0), COALESCE(SUM(billed_consumers),0),
+                       COALESCE(SUM(sold_units_kwh),0), COALESCE(SUM(current_assessment),0),
+                       COALESCE(SUM(ca_ex_subs),0), COALESCE(SUM(payment_count),0),
+                       COALESCE(SUM(payment_amount),0), COALESCE(SUM(total_outstanding),0)
+                FROM _k
+            """).fetchone()
+            tot, bil = int(r[0] or 0), int(r[1] or 0)
+            return {
+                "total_consumers": tot, "billed_consumers": bil, "unbilled_consumers": max(0, tot - bil),
+                "billing_ratio": round((bil / tot * 100.0) if tot else 0.0, 2),
+                "sold_units_kwh": round(float(r[2] or 0), 2), "sold_units_mu": round(float(r[2] or 0) / 1e6, 4),
+                "current_assessment": round(float(r[3] or 0), 2), "ca_ex_subs": round(float(r[4] or 0), 2),
+                "payment_count": int(r[5] or 0), "payment_amount": round(float(r[6] or 0), 2),
+                "total_outstanding": round(float(r[7] or 0), 2),
+            }
+        key_expr = "CONCAT_WS('|', UPPER(TRIM(CAST(DISCOM AS VARCHAR))), TRIM(CAST(ACCT_ID AS VARCHAR)))"
+        valid_pred = "ACCT_ID IS NOT NULL AND TRIM(CAST(ACCT_ID AS VARCHAR)) <> '' AND UPPER(TRIM(CAST(ACCT_ID AS VARCHAR))) <> 'NAN'"
+        r = con.execute(f"""
+            SELECT
+                COUNT(DISTINCT CASE WHEN {valid_pred} THEN {key_expr} END),
+                COUNT(DISTINCT CASE WHEN ({valid_pred}) AND UPPER(TRIM(COALESCE(BILLED_FLAG,'')))='BILLED' THEN {key_expr} END),
+                COALESCE(SUM(TRY_CAST(CONSUMPTION_CURR_MNTH AS DOUBLE)),0),
+                COALESCE(SUM(TRY_CAST(CURRENT_ASSESSMENT AS DOUBLE)),0),
+                COALESCE(SUM(TRY_CAST(CA_EX_SUBS AS DOUBLE)),0),
+                COUNT(DISTINCT CASE WHEN ({valid_pred}) AND UPPER(TRIM(COALESCE(PAID_FLAG,'')))='PAID' THEN {key_expr} END),
+                COALESCE(SUM(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE)),0),
+                COALESCE(SUM(TRY_CAST(TOTAL_OUTSTANDING AS DOUBLE)),0)
+            FROM _k
+        """).fetchone()
+        tot, bil = int(r[0] or 0), int(r[1] or 0)
+        return {
+            "total_consumers": tot, "billed_consumers": bil, "unbilled_consumers": max(0, tot - bil),
+            "billing_ratio": round((bil / tot * 100.0) if tot else 0.0, 2),
+            "sold_units_kwh": round(float(r[2] or 0), 2), "sold_units_mu": round(float(r[2] or 0) / 1e6, 4),
+            "current_assessment": round(float(r[3] or 0), 2), "ca_ex_subs": round(float(r[4] or 0), 2),
+            "payment_count": int(r[5] or 0), "payment_amount": round(float(r[6] or 0), 2),
+            "total_outstanding": round(float(r[7] or 0), 2),
+        }
+    finally:
+        con.close()
+
+
+def _metrics_row(g: pd.DataFrame) -> Dict[str, Any]:
+    k = compute_kpi(g)
+    return {
+        "Total Consumers": k["total_consumers"],
+        "Billed Consumers": k["billed_consumers"],
+        "Unbilled Consumers": k["unbilled_consumers"],
+        "Billing %": round(k["billing_ratio"], 1),
+        "Sold Units (MU)": round(k["sold_units_mu"], 2),
+        "Assessment (₹ Cr)": round(k["current_assessment"] / 1e7, 2),
+        "CA Excl. Subsidy (₹ Cr)": round(k["ca_ex_subs"] / 1e7, 2),
+        "Paying Consumers": k["payment_count"],
+        "Realization (₹ Cr)": round(k["payment_amount"] / 1e7, 2),
+        "Outstanding Dues (₹ Cr)": round(k["total_outstanding"] / 1e7, 2),
+    }
+
+
+def build_admin_summary(df: pd.DataFrame, group_col: str, include_subtotals: bool = True) -> pd.DataFrame:
+    if df.empty or group_col not in df.columns:
+        return pd.DataFrame()
+    valid = df.copy()
+    chain = [c for c in HIERARCHY_LEVEL_CHAINS.get(group_col, [group_col]) if c in valid.columns]
+    cols = set(valid.columns)
+    for c in chain:
+        valid[c] = valid[c].fillna("Unmapped").astype(str).str.strip().replace("", "Unmapped")
+
+    is_sum = "total_consumers" in cols
+    def _sc(c: str) -> str:
+        return f"COALESCE(SUM(TRY_CAST({_sql_ident(c)} AS DOUBLE)), 0)" if c in cols else "0"
+
+    if is_sum:
+        agg_sql = (
+            f"{_sc('total_consumers')}, {_sc('billed_consumers')}, {_sc('sold_units_kwh')}, "
+            f"{_sc('current_assessment')}, {_sc('ca_ex_subs')}, {_sc('payment_count')}, "
+            f"{_sc('payment_amount')}, {_sc('total_outstanding')}"
+        )
+    else:
+        key_expr = "CONCAT_WS('|', UPPER(TRIM(CAST(DISCOM AS VARCHAR))), TRIM(CAST(ACCT_ID AS VARCHAR)))"
+        b_pred = "UPPER(TRIM(COALESCE(BILLED_FLAG, ''))) = 'BILLED'" if "BILLED_FLAG" in cols else "1 = 0"
+        p_pred = "UPPER(TRIM(COALESCE(PAID_FLAG, ''))) = 'PAID'" if "PAID_FLAG" in cols else "1 = 0"
+        agg_sql = (
+            f"COUNT(DISTINCT {key_expr}), COUNT(DISTINCT CASE WHEN {b_pred} THEN {key_expr} END), "
+            f"{_sc('CONSUMPTION_CURR_MNTH')}, {_sc('CURRENT_ASSESSMENT')}, {_sc('CA_EX_SUBS')}, "
+            f"COUNT(DISTINCT CASE WHEN {p_pred} THEN {key_expr} END), {_sc('TOTAL_PAY_AMT')}, {_sc('TOTAL_OUTSTANDING')}"
+        )
+
+    def _to_metrics(r: Tuple[Any, ...]) -> Dict[str, Any]:
+        tot_c, b_c = int(round(r[0] or 0)), int(round(r[1] or 0))
+        return {
+            "Total Consumers": tot_c,
+            "Billed Consumers": b_c,
+            "Unbilled Consumers": max(0, tot_c - b_c),
+            "Billing %": round((b_c / tot_c * 100.0) if tot_c else 0.0, 1),
+            "Sold Units (MU)": round(float(r[2] or 0.0) / 1e6, 2),
+            "Assessment (₹ Cr)": round(float(r[3] or 0.0) / 1e7, 2),
+            "CA Excl. Subsidy (₹ Cr)": round(float(r[4] or 0.0) / 1e7, 2),
+            "Paying Consumers": int(round(r[5] or 0)),
+            "Realization (₹ Cr)": round(float(r[6] or 0.0) / 1e7, 2),
+            "Outstanding Dues (₹ Cr)": round(float(r[7] or 0.0) / 1e7, 2),
+        }
+
+    prefix_metrics: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+    children_map: Dict[Tuple[str, ...], List[str]] = {}
+    con = create_con()
+    try:
+        con.register("_adm_src", valid)
+        levels = [chain[:d] for d in range(1, len(chain) + 1)] if include_subtotals else [chain]
+        for lvl_cols in levels:
+            grp_sql = ", ".join(_sql_ident(c) for c in lvl_cols)
+            k_len = len(lvl_cols)
+            for row in con.execute(f"SELECT {grp_sql}, {agg_sql} FROM _adm_src GROUP BY {grp_sql} ORDER BY {grp_sql}").fetchall():
+                kt = tuple(str(x) for x in row[:k_len])
+                prefix_metrics[kt] = _to_metrics(row[k_len:])
+                children_map.setdefault(kt[:-1], []).append(kt[-1])
+        if include_subtotals:
+            prefix_metrics[()] = _to_metrics(con.execute(f"SELECT {agg_sql} FROM _adm_src").fetchone())
+    finally:
+        con.close()
+
+    rows: List[Dict[str, Any]] = []
+    if not include_subtotals:
+        for kt in sorted(prefix_metrics.keys()):
+            r = {c: v for c, v in zip(chain, kt)}
+            r.update(prefix_metrics[kt])
+            rows.append(r)
+        return pd.DataFrame(rows)
+
+    def _emit(prefix: Tuple[str, ...]) -> None:
+        depth = len(prefix)
+        for child in sorted(set(children_map.get(prefix, []))):
+            cur = prefix + (child,)
+            if depth == len(chain) - 1:
+                r = {c: v for c, v in zip(chain, cur)}
+                r.update(prefix_metrics[cur])
+                rows.append(r)
+            else:
+                _emit(cur)
+                stars = "★" * (len(chain) - 1 - depth)
+                sub = {chain[i]: cur[i] for i in range(depth)}
+                sub[chain[depth]] = f"{stars} Subtotal ({child})"
+                for cc in chain[depth + 1:]:
+                    sub[cc] = "—"
+                sub.update(prefix_metrics[cur])
+                rows.append(sub)
+
+    _emit(())
+    gt = {chain[0]: f"{'★' * len(chain)} GRAND TOTAL"}
+    for cc in chain[1:]:
+        gt[cc] = "—"
+    gt.update(prefix_metrics[()])
+    rows.append(gt)
+    return pd.DataFrame(rows)
+
+
+# ----------------- TIERED EXPORT ENGINE (RULE #13.9) -----------------
+def _style_sheet(ws, df: pd.DataFrame, highlight_totals: bool = True) -> None:
+    ws.views.sheetView[0].showGridLines = True
+    hfill = PatternFill(start_color=EXCEL_THEME["header_fill"], end_color=EXCEL_THEME["header_fill"], fill_type="solid")
+    hfont = Font(name="Calibri", size=11, bold=True, color=EXCEL_THEME["header_font"])
+    dfont = Font(name="Calibri", size=10)
+    sfill = PatternFill(start_color=EXCEL_THEME["subtotal_fill"], end_color=EXCEL_THEME["subtotal_fill"], fill_type="solid")
+    sfont = Font(name="Calibri", size=10, bold=True, color=EXCEL_THEME["subtotal_font"])
+    gfill = PatternFill(start_color=EXCEL_THEME["grand_total_fill"], end_color=EXCEL_THEME["grand_total_fill"], fill_type="solid")
+    gfont = Font(name="Calibri", size=10, bold=True, color=EXCEL_THEME["grand_total_font"])
+    border = Border(*([Side(style="thin", color=EXCEL_THEME["border_color"])] * 4))
+    align_c = Alignment(horizontal="center", vertical="center")
+    align_l = Alignment(horizontal="left", vertical="center")
+    align_r = Alignment(horizontal="right", vertical="center")
+
+    cols = [sanitize_excel_value(str(c)) for c in df.columns]
+    ws.append(cols)
+    for ci in range(1, len(cols) + 1):
+        c = ws.cell(row=1, column=ci)
+        c.fill, c.font, c.alignment, c.border = hfill, hfont, align_c, border
+
+    for ri, row in enumerate(df.itertuples(index=False), start=2):
+        clean = [sanitize_excel_value(None if pd.isna(v) else v) for v in row]
+        ws.append(clean)
+        head = [str(v) for v in clean[:4] if v is not None]
+        is_gt = highlight_totals and any("GRAND TOTAL" in s for s in head)
+        is_sub = highlight_totals and (not is_gt) and any("Subtotal" in s for s in head)
+        for ci, val in enumerate(clean, start=1):
+            c = ws.cell(row=ri, column=ci)
+            c.border = border
+            if is_gt:
+                c.fill, c.font = gfill, gfont
+            elif is_sub:
+                c.fill, c.font = sfill, sfont
+            else:
+                c.font = dfont
+            if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+                c.alignment, c.number_format = align_r, EXCEL_INT_FORMAT
+            elif isinstance(val, (float, np.floating)):
+                c.alignment, c.number_format = align_r, EXCEL_FLOAT_FORMAT
+            else:
+                c.alignment = align_l
+
+    for col in ws.columns:
+        letter = get_column_letter(col[0].column)
+        w = max((len(str(cell.value or "")) for cell in col[:100]), default=10)
+        ws.column_dimensions[letter].width = min(max(w + 3, 12), 45)
+
+
+def export_summary_xlsx(kpi: Dict[str, Any], admin_df: pd.DataFrame, out_path: str, period_display: str, mode: str) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    kpi_rows = [
+        {"Metric": "Master Period", "Value": period_display},
+        {"Metric": "Data Scope Mode", "Value": "Open Access Register" if mode == "oa" else "Full Statewide Division Summary"},
+        {"Metric": "Total Consumers (Distinct DISCOM + ACCT_ID)", "Value": kpi["total_consumers"]},
+        {"Metric": "Billed Consumers", "Value": kpi["billed_consumers"]},
+        {"Metric": "Unbilled Consumers", "Value": kpi["unbilled_consumers"]},
+        {"Metric": "Billing Ratio (%)", "Value": kpi["billing_ratio"]},
+        {"Metric": "Sold Units (kWh)", "Value": kpi["sold_units_kwh"]},
+        {"Metric": "Sold Units (MU)", "Value": kpi["sold_units_mu"]},
+        {"Metric": "Current Assessment (₹)", "Value": kpi["current_assessment"]},
+        {"Metric": "CA Excl. Subsidy (₹)", "Value": kpi["ca_ex_subs"]},
+        {"Metric": "Paying Consumers", "Value": kpi["payment_count"]},
+        {"Metric": "Total Payment Realization (₹)", "Value": kpi["payment_amount"]},
+        {"Metric": "Total Outstanding Balance (₹)", "Value": kpi["total_outstanding"]},
+    ]
+    wb = openpyxl.Workbook()
+    ws_kpi = wb.active
+    ws_kpi.title = "KPI Summary"
+    _style_sheet(ws_kpi, pd.DataFrame(kpi_rows), highlight_totals=False)
+    ws_adm = wb.create_sheet(title="Admin Summary")
+    _style_sheet(ws_adm, admin_df, highlight_totals=True)
+    wb.save(out_path)
+    return {"path": out_path, "rows": len(admin_df), "elapsed_s": round(time.perf_counter() - t0, 3)}
+
+
+def decide_export_format(row_count: int, col_count: int, requested: str) -> Tuple[str, Optional[str]]:
+    req = (requested or "auto").strip().lower().lstrip(".")
+    cells = row_count * col_count
+    if req == "auto":
+        if row_count > AUTO_EXCEL_MAX_ROWS or cells > AUTO_EXCEL_MAX_CELLS:
+            return "csv", (
+                f"[AUTO-FORMAT] Switching detailed list to CSV "
+                f"(rows={row_count:,}, cols={col_count:,}, cells={cells:,} > "
+                f"AUTO_EXCEL_MAX_ROWS={AUTO_EXCEL_MAX_ROWS:,} or AUTO_EXCEL_MAX_CELLS={AUTO_EXCEL_MAX_CELLS:,}). "
+                f"Use --format xlsx to force Excel (up to {EXCEL_MAX_DATA_ROWS:,} rows)."
+            )
+        return "xlsx", None
+    if req == "xlsx" and row_count > EXCEL_MAX_DATA_ROWS:
+        return "csv", f"[FORMAT OVERRIDE] Exceeds Excel ceiling ({EXCEL_MAX_DATA_ROWS:,}); falling back to CSV."
+    return req, None
+
+
+def export_detail_list(
+    parquet_path: str,
+    where_sql: str,
+    params: List[Any],
+    select_cols: List[str],
+    out_base: str,
+    requested_format: str,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    norm_pq = parquet_path.replace("\\", "/")
+    col_sql = ", ".join(_sql_ident(c) for c in select_cols) if select_cols else "*"
+    sql_body = f"SELECT {col_sql} FROM read_parquet({_sql_lit(norm_pq)}) {where_sql}"
+
+    con = create_con()
+    try:
+        expected = int(con.execute(f"SELECT COUNT(*) FROM read_parquet({_sql_lit(norm_pq)}) {where_sql}", params).fetchone()[0])
+        col_count = len(select_cols)
+        fmt, notice = decide_export_format(expected, col_count, requested_format)
+        if notice:
+            print(notice)
+        out_path = f"{out_base}.{fmt}"
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        norm_out = out_path.replace("\\", "/")
+
+        if fmt in ("csv", "csv.gz"):
+            comp = ", COMPRESSION GZIP" if fmt == "csv.gz" else ""
+            raw_sql = _escape_params_single_pass(sql_body, params)
+            try:
+                con.execute(f"COPY ({raw_sql}) TO {_sql_lit(norm_out)} (FORMAT CSV, HEADER true{comp})")
+                exported = int(con.execute(f"SELECT COUNT(*) FROM read_csv_auto({_sql_lit(norm_out)}, all_varchar=true)").fetchone()[0])
+            except Exception as copy_err:
+                print(f"[WARN] DuckDB COPY fallback ({copy_err}); using DataFrame CSV export.")
+                df_fb = con.execute(sql_body, params).df()
+                df_fb.to_csv(out_path, index=False, compression="gzip" if fmt == "csv.gz" else None)
+                exported = len(df_fb)
+        else:
+            if expected <= STYLED_EXCEL_MAX_ROWS:
+                df_out = con.execute(sql_body, params).df()
+                wb = openpyxl.Workbook()
+                ws = wb.active
+                ws.title = "Detail List"
+                _style_sheet(ws, df_out, highlight_totals=False)
+                wb.save(out_path)
+                exported = len(df_out)
+            else:
+                cur = con.execute(sql_body, params)
+                wb = openpyxl.Workbook(write_only=True)
+                ws = wb.create_sheet(title="Detail List")
+                hfill = PatternFill(start_color=EXCEL_THEME["header_fill"], end_color=EXCEL_THEME["header_fill"], fill_type="solid")
+                hfont = Font(name="Calibri", size=11, bold=True, color=EXCEL_THEME["header_font"])
+                hcells = []
+                for d in (cur.description or []):
+                    hc = openpyxl.cell.WriteOnlyCell(ws, value=sanitize_excel_value(d[0]))
+                    hc.fill, hc.font = hfill, hfont
+                    hcells.append(hc)
+                ws.append(hcells)
+                exported = 0
+                while True:
+                    batch = cur.fetchmany(EXPORT_STREAM_BATCH_SIZE)
+                    if not batch:
+                        break
+                    for tup in batch:
+                        ws.append([sanitize_excel_value(v) for v in tup])
+                    exported += len(batch)
+                    if exported % 50_000 == 0:
+                        print(f"  [STREAM] Wrote {format_in(exported)} / {format_in(expected)} rows...")
+                wb.save(out_path)
+    finally:
+        con.close()
+
+    elapsed = round(time.perf_counter() - t0, 3)
+    return {
+        "path": out_path,
+        "format": fmt,
+        "expected_rows": expected,
+        "exported_rows": exported,
+        "col_count": col_count,
+        "parity_ok": (exported == expected),
+        "elapsed_s": elapsed,
+    }
+
+
+def _split_arg(val: Optional[str]) -> List[str]:
+    if not val:
+        return []
+    return [x.strip() for x in val.split(",") if x.strip()]
+
+
+# ----------------- MAIN CLI ENTRYPOINT -----------------
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Standalone Open Access & Billing Revenue Analysis (DuckDB + Tiered Excel/CSV Exports)"
+    )
+    parser.add_argument("--data-dir", default=DEFAULT_MASTER_DATA_DIR, help="Path to monthly master data folder (e.g. D:\\Master Data\\102026)")
+    parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_PATH, help="Path to UPPCL Division Code Mapping.xlsx")
+    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Directory for ZSTD Parquet caches")
+    parser.add_argument("--parquet", default=None, help="Optional explicit Parquet file (bypasses source directory scan)")
+    parser.add_argument("--mode", choices=["oa", "full"], default="oa", help="Dataset mode: oa (Open Access register) or full (statewide division summary)")
+    parser.add_argument("--month", default=None, help="Override master month (01-12)")
+    parser.add_argument("--year", default=None, help="Override master year (YYYY)")
+    parser.add_argument("--admin-level", choices=["discom", "zone", "circle", "division"], default="division", help="Admin hierarchy summary level")
+    parser.add_argument("--no-subtotals", action="store_true", help="Disable Circle/Zone/DISCOM subtotal rows in summary")
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Output directory (defaults to ./output alongside script)")
+    parser.add_argument("--format", choices=["auto", "xlsx", "csv", "csv.gz"], default="auto", help="Detailed list export format")
+    parser.add_argument("--column-scope", choices=["all", "executive", "billing", "technical"], default="all", help="Columns exported in detailed list")
+    parser.add_argument("--force-refresh", action="store_true", help="Force rebuild Parquet cache from source .csv.gz files")
+
+    # Multi-value filters (comma-separated)
+    filter_arg_map = {
+        "--discom": "DISCOM", "--zone": "ZONE_NAME", "--circle": "CIRCLE_NAME",
+        "--division": "DIVISION_NAME", "--opr-flag": "OPR_FLG", "--tariff": "TARIFF_CATEGORY",
+        "--billed": "BILLED_FLAG", "--paid": "PAID_FLAG", "--oa-config": "OA_CONFIG",
+        "--smart-meter": "SMART_METER_FLAG", "--load-range": "LOAD_RANGE",
+        "--supply-type": "SUPPLY_TYPE", "--connection-type": "CONNECTION_TYPE",
+        "--bill-cyc": "BILL_CYC_CD", "--mtr-type": "MTR_TYPE_CD",
+        "--mtr-config": "MTR_CONFIG_TY_CD", "--mtr-make": "MTR_MAKE",
+        "--mr-source": "MR_SOURCE_CD", "--mr-remark": "METER_READ_REMARK",
+        "--bill-basis": "BILL_BASIS", "--inf-bill": "INF_BILL", "--presys": "CMPRESYS_CODE",
+    }
+    for flag, col in filter_arg_map.items():
+        parser.add_argument(flag, default=None, help=f"Comma-separated filter on {col}")
+
+    args = parser.parse_args(argv)
+    t_total = time.perf_counter()
+
+    period = parse_folder_period(args.data_dir)
+    month = f"{int(args.month):02d}" if args.month else period["month"]
+    year = args.year.strip() if args.year else period["year"]
+    period_display = f"{MONTH_NAMES.get(month, month)} {year}"
+    period_tag = f"{month}{year}"
+
+    print("=" * 78)
+    print("OPEN ACCESS & BILLING REVENUE ANALYSIS — STANDALONE DUCKDB RUNNER")
+    print("=" * 78)
+    print(f"Period       : {period_display}")
+    print(f"Mode         : {args.mode.upper()}")
+    print(f"Admin Level  : {args.admin_level.upper()} (subtotals={'ON' if not args.no_subtotals else 'OFF'})")
+    print(f"Output Dir   : {args.output_dir}")
+
+    try:
+        parquet_path = load_or_build_parquet(
+            mode=args.mode,
+            data_dir=args.data_dir,
+            mapping_path=args.mapping_file,
+            cache_dir=args.cache_dir,
+            month=month,
+            year=year,
+            force_refresh=args.force_refresh,
+            explicit_parquet=args.parquet,
+        )
+    except Exception as e:
+        sys.stderr.write(f"[ERROR] Failed to prepare DuckDB Parquet source: {e}\n")
+        return 1
+
+    # Inspect schema & apply filters via DuckDB
+    con = create_con()
+    try:
+        avail_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_sql_lit(parquet_path.replace(os.sep, '/'))}) LIMIT 0").fetchall()]
+        active_filters: Dict[str, List[str]] = {}
+        for flag, col in filter_arg_map.items():
+            attr = flag.lstrip("-").replace("-", "_")
+            vals = _split_arg(getattr(args, attr, None))
+            if vals:
+                active_filters[col] = vals
+        where_sql, params = build_where_clause(active_filters, avail_cols)
+        df_filtered = con.execute(
+            f"SELECT * FROM read_parquet({_sql_lit(parquet_path.replace(os.sep, '/'))}) {where_sql}",
+            params,
+        ).df()
+    finally:
+        con.close()
+
+    kpi = compute_kpi(df_filtered)
+    admin_col = ADMIN_CLI_MAP[args.admin_level]
+    admin_df = build_admin_summary(df_filtered, group_col=admin_col, include_subtotals=(not args.no_subtotals))
+
+    print("-" * 78)
+    print(f"Total Consumers     : {format_in(kpi['total_consumers'])}")
+    print(f"Billed / Unbilled   : {format_in(kpi['billed_consumers'])} / {format_in(kpi['unbilled_consumers'])} ({format_in(kpi['billing_ratio'], 1)}%)")
+    print(f"Sold Units          : {format_in(kpi['sold_units_mu'], 2)} MU ({format_in(kpi['sold_units_kwh'], 0)} kWh)")
+    print(f"Current Assessment  : ₹ {format_in(kpi['current_assessment']/1e7, 2)} Cr")
+    print(f"CA Excl. Subsidy    : ₹ {format_in(kpi['ca_ex_subs']/1e7, 2)} Cr")
+    print(f"Payment Realization : ₹ {format_in(kpi['payment_amount']/1e7, 2)} Cr ({format_in(kpi['payment_count'])} paying)")
+    print(f"Total Outstanding   : ₹ {format_in(kpi['total_outstanding']/1e7, 2)} Cr")
+    print("-" * 78)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    mode_tag = "OA" if args.mode == "oa" else "Statewide"
+    summary_path = os.path.join(args.output_dir, f"{mode_tag}_Summary_{args.admin_level}_{period_tag}.xlsx")
+    detail_base = os.path.join(args.output_dir, f"{mode_tag}_Detail_List_{period_tag}")
+
+    select_cols = (
+        [c for c in COLUMN_PRESETS[args.column_scope] if c in avail_cols]
+        if args.column_scope in COLUMN_PRESETS and args.mode == "oa"
+        else avail_cols
+    )
+    if not select_cols:
+        select_cols = avail_cols
+
+    sum_res = export_summary_xlsx(kpi, admin_df, summary_path, period_display, args.mode)
+    print(f"[EXPORT] Summary (.xlsx)     : {sum_res['path']} | {format_in(sum_res['rows'])} rows | {sum_res['elapsed_s']:.3f}s")
+
+    det_res = export_detail_list(parquet_path, where_sql, params, select_cols, detail_base, args.format)
+    parity_tag = "[PARITY OK]" if det_res["parity_ok"] else "[PARITY MISMATCH]"
+    print(
+        f"[EXPORT] Detail ({det_res['format']})     : {det_res['path']} | "
+        f"{format_in(det_res['exported_rows'])}/{format_in(det_res['expected_rows'])} rows | "
+        f"{det_res['col_count']} cols | {det_res['elapsed_s']:.3f}s | {parity_tag}"
+    )
+
+    if not det_res["parity_ok"]:
+        sys.stderr.write("[ERROR] Export row parity mismatch detected!\n")
+        return 2
+
+    print(f"[DONE] Completed successfully in {time.perf_counter() - t_total:.2f}s.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -76,23 +76,24 @@ The Administrative Summary table provides hierarchical aggregation conforming to
 
 ---
 
-### 4. Dual Data Scope Ingestion & Real-Time Status Telemetry (Rule #12)
+### 4. Dual Data Scope Ingestion, Omnidirectional DuckDB Filtering & Tiered Exports (Rules #9, #12, #13, #14)
 
-To accommodate both specialized Open Access audits and statewide revenue evaluations across ~4.67 Crore consumers within system hardware constraints (15.34 GB RAM), the system implements a dual-mode ingestion architecture:
+To accommodate both specialized Open Access audits and statewide revenue evaluations within local RAM limits, the system uses a DuckDB-backed dual-mode architecture configured via `config.py`:
 
 1. **Dual Ingestion Mode Switcher:**
-   - **Mode A: Open Access Register (534 OA Consumers - Fast In-Memory):** Ingests authentic Open Access records (`MTR_CONFIG_TY_CD LIKE '%OA%'`) cached in `data_cache/{folder}_oa_dataset.parquet`. Loads in 0.02 seconds with full in-memory responsiveness.
-   - **Mode B: Full Statewide Register (~4.67 Crore Consumers - DuckDB Vectorized):** Pre-aggregates authentic monthly metrics across all 509 division archives into `data_cache/{folder}_full_master_summary.parquet` (51 KB). Loads in 0.003 seconds and utilizes DuckDB multithreaded group-by operations across 16 CPU cores without exceeding system memory limits.
-2. **Dynamic Filter 9 (`OA Config`) Alignment (Rule #7):**
-   - Populated dynamically from authentic source data rather than hardcoded options.
-   - In OA mode, defaults to `(All)` across the 534 authentic OA records.
-   - In Full Statewide mode, allows instant toggling between Open Access consumers (`YES`: 534 records) and general consumers (`NO`: 4,67,39,667 records).
-3. **Real-Time System Telemetry & Status Bar:**
-   - Located permanently above the KPI cards.
-   - Displays live status badge (`🟢 ALL 22 FILTERS FULL SCOPE` / `🟡 FILTERING ACTIVE`).
-   - Dynamic in-scope progress bar and count (`X / Total Consumers (Y.Y%)`).
-   - Active filter criteria chips listing exact dimensions currently narrowed.
-   - Live revenue and billing telemetry counters with DuckDB query latency indicator (`< 0.05s`).
+   - **Mode A: Open Access Register (Consumer-Level, 167 Columns):** Ingests authentic Open Access records (`MTR_CONFIG_TY_CD LIKE '%OA%'`) cached as ZSTD-compressed Parquet via DuckDB `COPY` in `data_cache/{folder}_oa_dataset.parquet`.
+   - **Mode B: Full Statewide Summary (Division-Level DuckDB Aggregates):** Pre-aggregates authentic monthly metrics across all valid division archives using dynamic period-aware `LAST_BILL_DATE` SQL parsing (`DD-MMM-YYYY`, `DD-MMM-YY`, `YYYY-MM-DD`, `DD/MM/YYYY`) into `data_cache/{folder}_full_master_summary.parquet`. Consumer-level filters 5–22 apply strictly in Open Access Register mode.
+2. **Omnidirectional Cascading Filters (Rules #7 & #12):**
+   - Executed in DuckDB SQL via `compute_omnidirectional_options_duckdb()` with **Independent Exclusion Recalculation** — each filter's options reflect all active selections across every other dimension, propagating bidirectionally (`Division ↔ Circle ↔ Zone ↔ DISCOM` and `Admin ↔ Consumer Attributes`).
+   - All dropdown options are populated dynamically from authentic data (no hardcoded `Billed`/`Paid`/`OA`/`Smart Meter` options).
+   - **Documented Exception:** Per commit `64f2ecf`, `5. OPR_FLAG` defaults to `['Y']` in Open Access Register mode and is immediately surfaced in the status bar.
+3. **Real-Time Telemetry & Status Bar:**
+   - Displays active status badge, dynamic consumer counts, Indian comma-formatted (`en-IN`) KPIs, all active filter restrictions, **real measured** DuckDB query latency (`time.perf_counter()`), and **programmatic Rule #6 parity validation** (`validate_count_parity`).
+4. **Standalone CMD Runner & Tiered Exports (Rule #13 & #13.9):**
+   - Portable standalone script: `open_access_analysis_standalone.py` (zero project-module dependencies).
+   - Exports both **Summary** (`.xlsx` with KPI Summary + styled Admin Summary) and **Detailed List** (`.xlsx`, `.csv`, or `.csv.gz`).
+   - Configurable thresholds: `AUTO_EXCEL_MAX_ROWS=100,000`, `AUTO_EXCEL_MAX_CELLS=5,000,000`, `STYLED_EXCEL_MAX_ROWS=10,000`.
+   - Multi-threaded native DuckDB `COPY` for `.csv`/`.csv.gz` and tiered styled vs streaming `openpyxl.Workbook(write_only=True)` for `.xlsx` with illegal XML control-character sanitization and SQL `COUNT(*)` parity verification (`[PARITY OK]` / `[PARITY MISMATCH]`).
 
 ---
 

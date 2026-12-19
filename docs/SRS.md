@@ -1,11 +1,13 @@
 # Software Requirements Specification (SRS)
 ## Open Access Consumers & Billing Revenue Analysis Dashboard
 
-**Document Version:** 4.0.0  
-**Effective Date:** November 2026  
+**Document Version:** 5.0.0  
+**Effective Date:** December 2026  
 **System Name:** Open Access & Billing Revenue Analysis System  
 **Deployment Target:** UPPCL Electricity Distribution Companies (DVVNL, KESCO, MVVNL, PuVVNL, PVVNL)  
-**Compliance Standards:** Universal Agent Rules (`global.md`), Strict Zero Synthetic Data Policy, Rule #6 (1:1 Parity), Rule #7 (Exact Excel AutoFilter Semantics Above Summaries), Rule #8 (Indian Number Formatting)
+**Compliance Standards:** Universal Agent Rules (`global.md` Rules #1–#14), Strict Zero Synthetic Data Policy, Rule #6 (1:1 Parity), Rule #7 (Exact Excel AutoFilter Semantics Above Summaries), Rule #8 (Indian Number Formatting), Rule #9 (Centralized Configuration), Rule #12 (Omnidirectional DuckDB Cross-Filtering), Rule #13 (Standalone CMD Script & Tiered Exports), Rule #14 (DuckDB Default Database)
+
+> **Documented Project Exception (per `global.md` Scope & Priority):** Per commit `64f2ecf` (explicit project requirement), `5. OPR_FLAG` defaults to `['Y']` in Open Access Register mode to present active operational OA consumers initially (e.g., 526 of 534 in `102026`). Disconnected (`N`) records remain one click away via `(Select All)` or checking `N`, and the active restriction is explicitly displayed in the real-time status bar (`🟡 FILTERING ACTIVE (1) | OPR_FLAG (Y)`).
 
 ---
 

@@ -90,14 +90,21 @@ def format_in(val: Any, decimals: int = 0, prefix: str = "") -> str:
     """
     Formats integers and floats using the Indian numbering system:
     1,000, 10,000, 1,00,000, 10,00,000, 1,00,00,000.
-    Preserves precision and gracefully handles nulls, negatives, and currency.
+    Preserves precision and gracefully handles nulls, infinities, booleans, negatives, and currency.
     """
-    if val is None or pd.isna(val) or val == "":
+    if val is None or isinstance(val, bool):
         return "-"
+    try:
+        if pd.isna(val) or val == "":
+            return "-"
+    except (ValueError, TypeError):
+        pass
     try:
         num = float(val)
     except (ValueError, TypeError):
         return str(val)
+    if math.isnan(num) or math.isinf(num):
+        return "-"
     
     is_neg = num < 0
     num = abs(num)
@@ -139,7 +146,7 @@ def format_currency_dual(val: Any) -> str:
     sign = "-" if num < 0 else ""
     if abs_num >= 10000000:
         cr = num / 10000000.0
-        return f"{sign}₹ {abs(cr):.2f} Cr ({format_in(num, decimals=2, prefix='₹ ')})"
+        return f"{sign}₹ {format_in(abs(cr), decimals=2)} Cr ({format_in(num, decimals=2, prefix='₹ ')})"
     return format_in(num, decimals=2, prefix="₹ ")
 
 # ----------------- MASTER PERIOD EXTRACTION -----------------
@@ -177,11 +184,15 @@ def parse_folder_period(folder_path: str) -> Dict[str, str]:
     }
 
 # ----------------- AUTHORITATIVE DIVISION HIERARCHY MAPPING -----------------
-def load_division_mapping(mapping_path: str = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx") -> Dict[str, Dict[str, str]]:
+def load_division_mapping(mapping_path: Optional[str] = None) -> Dict[str, Dict[str, str]]:
     """
     Loads authoritative division hierarchy mapping:
     Div_Code -> {DIVISION_NAME, CIRCLE_NAME, ZONE_NAME, DISCOM, DISTRICT}
+    Defaults to config.DEFAULT_MAPPING_PATH (env-overridable per Rule #9).
     """
+    if mapping_path is None:
+        from config import DEFAULT_MAPPING_PATH
+        mapping_path = DEFAULT_MAPPING_PATH
     div_map = {}
     if not os.path.exists(mapping_path):
         return div_map
