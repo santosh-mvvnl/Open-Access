@@ -265,12 +265,30 @@ class TestStandaloneScriptAndRealCache(unittest.TestCase):
         self.assertIn("Enter Master Data folder path", proc.stdout)
         self.assertIn("[CANCELLED]", proc.stdout)
 
+    def test_whitespace_trim_and_null_safety_in_duckdb_filter(self):
+        df_ws = pd.DataFrame([
+            {"DISCOM": "MVVNL", "OPR_FLG": "Y", "METER_READ_REMARK": "OK ", "CMPRESYS_CODE": None},
+            {"DISCOM": "MVVNL", "OPR_FLG": "Y", "METER_READ_REMARK": " BR", "CMPRESYS_CODE": "MV01 "},
+            {"DISCOM": "PVVNL", "OPR_FLG": "N", "METER_READ_REMARK": "ADF", "CMPRESYS_CODE": "PV01"},
+        ])
+        out = filter_dataframe_duckdb(
+            df_ws,
+            {"OPR_FLG": ["Y"], "METER_READ_REMARK": ["OK", "BR"]},
+        )
+        self.assertEqual(len(out), 2)
+        out_cm = filter_dataframe_duckdb(df_ws, {"CMPRESYS_CODE": ["MV01"]})
+        self.assertEqual(len(out_cm), 1)
+        # Unfiltered None selection preserves NULL rows
+        out_all = filter_dataframe_duckdb(df_ws, {"OPR_FLG": ["Y"], "CMPRESYS_CODE": None})
+        self.assertEqual(len(out_all), 2)
+
     def test_real_oa_parquet_parity_and_standalone_cli(self):
         pq = os.path.join(PROJECT_ROOT, "data_cache", "102026_oa_dataset.parquet")
         if not os.path.exists(pq):
             self.skipTest("102026_oa_dataset.parquet not present")
         with tempfile.TemporaryDirectory() as tmp:
             script = os.path.join(PROJECT_ROOT, "open_access_analysis_standalone.py")
+            # Default run applies Option B (OPR_FLG=Y) matching dashboard (526 consumers for 102026)
             proc = subprocess.run(
                 [
                     sys.executable, script,
@@ -285,10 +303,45 @@ class TestStandaloneScriptAndRealCache(unittest.TestCase):
                 timeout=60,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("[DEFAULT FILTER] OPR_FLG=Y", proc.stdout)
+            self.assertIn("526/526 rows", proc.stdout)
             self.assertIn("[PARITY OK]", proc.stdout)
             files = os.listdir(tmp)
             self.assertTrue(any(f.startswith("OA_Summary_") and f.endswith(".xlsx") for f in files))
             self.assertTrue(any(f.startswith("OA_Detail_List_") and f.endswith(".xlsx") for f in files))
+
+        # Verify --opr-flag ALL overrides default and returns all 534 rows
+        with tempfile.TemporaryDirectory() as tmp_all:
+            proc_all = subprocess.run(
+                [
+                    sys.executable, script,
+                    "--parquet", pq,
+                    "--mode", "oa",
+                    "--opr-flag", "ALL",
+                    "--format", "csv",
+                    "--output-dir", tmp_all,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc_all.returncode, 0, msg=proc_all.stderr + "\n" + proc_all.stdout)
+            self.assertIn("534/534 rows", proc_all.stdout)
+            self.assertIn("[PARITY OK]", proc_all.stdout)
+
+    def test_real_112026_trim_regression_parity(self):
+        pq = os.path.join(PROJECT_ROOT, "data_cache", "112026_oa_dataset.parquet")
+        if not os.path.exists(pq):
+            self.skipTest("112026_oa_dataset.parquet not present")
+        from duckdb_oa_engine import read_parquet_duckdb
+        df = read_parquet_duckdb(pq)
+        out = filter_dataframe_duckdb(
+            df,
+            {"OPR_FLG": ["Y"], "METER_READ_REMARK": ["A", "BR", "OK", "RDF"]},
+        )
+        # Previously collapsed to 81 due to trailing spaces; must preserve all 538 active rows!
+        self.assertEqual(len(out), 538)
+        self.assertEqual(calculate_kpi_summary(out)["billed_consumers"], 458)
 
 
 if __name__ == "__main__":

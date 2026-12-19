@@ -54,6 +54,7 @@ Run independently from Windows CMD — when started without `--data-dir`, it pro
 python open_access_analysis_standalone.py
 python open_access_analysis_standalone.py --no-gui
 python open_access_analysis_standalone.py --data-dir "D:\Master Data\102026" --admin-level circle --format auto
+python open_access_analysis_standalone.py --data-dir "D:\Master Data\102026" --opr-flag ALL --format csv
 python open_access_analysis_standalone.py --mode full --data-dir "D:\Master Data\102026" --force-refresh
 ```
 

@@ -698,7 +698,7 @@ if band1_specs:
         with col_ui:
             sel = render_excel_autofilter_popover(spec["label"], opts, k, full_options_map[k], spec.get("default_selected"))
         final_checked_map[k] = sel
-        final_selections[k] = None if (len(sel) == len(full_options_map[k]) and len(opts) == len(full_options_map[k])) else sel
+        final_selections[k] = None if len(sel) == len(opts) else sel
 
 if band2_specs:
     st.markdown("<div class='filter-band-header'>⚡ Band 2: Operational, Billing & Technical Status (Omnidirectional Filters 5 to 11)</div>", unsafe_allow_html=True)
@@ -709,7 +709,7 @@ if band2_specs:
         with col_ui:
             sel = render_excel_autofilter_popover(spec["label"], opts, k, full_options_map[k], spec.get("default_selected"))
         final_checked_map[k] = sel
-        final_selections[k] = None if (len(sel) == len(full_options_map[k]) and len(opts) == len(full_options_map[k])) else sel
+        final_selections[k] = None if len(sel) == len(opts) else sel
 
 if band3_specs:
     st.markdown("<div class='filter-band-header'>📟 Band 3: Metering, Reading & Connection Profile (Omnidirectional Filters 12 to 22)</div>", unsafe_allow_html=True)
@@ -722,7 +722,7 @@ if band3_specs:
         with col_ui:
             sel = render_excel_autofilter_popover(spec["label"], opts, k, full_options_map[k], spec.get("default_selected"))
         final_checked_map[k] = sel
-        final_selections[k] = None if (len(sel) == len(full_options_map[k]) and len(opts) == len(full_options_map[k])) else sel
+        final_selections[k] = None if len(sel) == len(opts) else sel
 
     b3_r2_cols = st.columns(6)
     for col_ui, spec in zip(b3_r2_cols[:len(row2)], row2):
@@ -731,7 +731,7 @@ if band3_specs:
         with col_ui:
             sel = render_excel_autofilter_popover(spec["label"], opts, k, full_options_map[k], spec.get("default_selected"))
         final_checked_map[k] = sel
-        final_selections[k] = None if (len(sel) == len(full_options_map[k]) and len(opts) == len(full_options_map[k])) else sel
+        final_selections[k] = None if len(sel) == len(opts) else sel
 
     with b3_r2_cols[5]:
         st.write("")
@@ -765,15 +765,15 @@ active_filter_restrictions: List[str] = []
 for spec in active_filter_specs:
     k = spec["key"]
     sel = final_checked_map.get(k, [])
-    full_opts = full_options_map.get(k, [])
-    if len(sel) < len(full_opts):
+    avail_opts = omni_options_map.get(k, [])
+    if len(sel) < len(avail_opts):
         short_lbl = spec["label"].split(". ", 1)[-1]
         if len(sel) == 0:
             active_filter_restrictions.append(f"{short_lbl} (None)")
         elif len(sel) <= 2:
             active_filter_restrictions.append(f"{short_lbl} ({', '.join(sel)})")
         else:
-            active_filter_restrictions.append(f"{short_lbl} ({len(sel)}/{len(full_opts)})")
+            active_filter_restrictions.append(f"{short_lbl} ({len(sel)}/{len(avail_opts)})")
 
 n_in_scope = kpi["total_consumers"]
 n_total_loaded = (

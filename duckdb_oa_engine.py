@@ -619,9 +619,9 @@ def build_duckdb_where_clause(
             clauses.append("1 = 0")
             continue
         ident = _sql_quote_ident(col_name)
-        str_vals = [str(v) for v in sel_vals]
+        str_vals = [str(v).strip() for v in sel_vals]
         placeholders = ", ".join(["?"] * len(str_vals))
-        clauses.append(f"CAST(COALESCE({ident}, '') AS VARCHAR) IN ({placeholders})")
+        clauses.append(f"TRIM(CAST(COALESCE({ident}, '') AS VARCHAR)) IN ({placeholders})")
         params.extend(str_vals)
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""

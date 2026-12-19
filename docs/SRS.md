@@ -7,7 +7,7 @@
 **Deployment Target:** UPPCL Electricity Distribution Companies (DVVNL, KESCO, MVVNL, PuVVNL, PVVNL)  
 **Compliance Standards:** Universal Agent Rules (`global.md` Rules #1–#14), Strict Zero Synthetic Data Policy, Rule #6 (1:1 Parity), Rule #7 (Exact Excel AutoFilter Semantics Above Summaries), Rule #8 (Indian Number Formatting), Rule #9 (Centralized Configuration), Rule #12 (Omnidirectional DuckDB Cross-Filtering), Rule #13 (Standalone CMD Script & Tiered Exports), Rule #14 (DuckDB Default Database)
 
-> **Documented Project Exception (per `global.md` Scope & Priority):** Per commit `64f2ecf` (explicit project requirement), `5. OPR_FLAG` defaults to `['Y']` in Open Access Register mode to present active operational OA consumers initially (e.g., 526 of 534 in `102026`). Disconnected (`N`) records remain one click away via `(Select All)` or checking `N`, and the active restriction is explicitly displayed in the real-time status bar (`🟡 FILTERING ACTIVE (1) | OPR_FLAG (Y)`).
+> **Documented Project Exception (per `global.md` Scope & Priority — Option B):** Per commit `64f2ecf` and user confirmation, `5. OPR_FLAG` defaults to `['Y']` in **both** the dashboard (`app.py`) and the standalone script (`open_access_analysis_standalone.py` in `oa` mode) to present active operational OA consumers identically by default (e.g., 526 of 534 in `102026`, 538 of 546 in `112026`). Disconnected (`N`) records remain one click away via `(Select All)` in the dashboard or `--opr-flag ALL` / `--opr-flag Y,N` in the standalone CLI.
 
 ---
 

@@ -1093,7 +1093,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             attr = flag.lstrip("-").replace("-", "_")
             vals = _split_arg(getattr(args, attr, None))
             if vals:
+                if len(vals) == 1 and vals[0].upper() == "ALL":
+                    continue
                 active_filters[col] = vals
+
+        # Option B parity alignment with dashboard (config.py / commit 64f2ecf):
+        # In OA Register mode, default OPR_FLG to ['Y'] unless user explicitly passed --opr-flag
+        if args.mode == "oa" and "OPR_FLG" in avail_cols and args.opr_flag is None:
+            active_filters["OPR_FLG"] = ["Y"]
+            print("[DEFAULT FILTER] OPR_FLG=Y (matches dashboard default). Pass --opr-flag ALL or --opr-flag Y,N to include disconnected records.")
+
         where_sql, params = build_where_clause(active_filters, avail_cols)
         df_filtered = con.execute(
             f"SELECT * FROM read_parquet({_sql_lit(parquet_path.replace(os.sep, '/'))}) {where_sql}",
