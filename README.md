@@ -49,9 +49,10 @@ python -m streamlit run app.py --server.port 8503
 Open `http://localhost:8503` in your web browser.
 
 ### 3. Standalone CMD Script (Rule #13)
-Run independently from Windows CMD (exports both styled Summary `.xlsx` and Detailed List `.xlsx`/`.csv`/`.csv.gz` with `[PARITY OK]` validation):
+Run independently from Windows CMD — when started without `--data-dir`, it prompts you to select the Master Data folder (via Windows folder picker, with CMD text prompt fallback) and asks whether to run in **Open Access Register** or **Full Statewide Summary** mode. Both styled Summary `.xlsx` and Detailed List `.xlsx`/`.csv`/`.csv.gz` are exported with `[PARITY OK]` validation:
 ```powershell
 python open_access_analysis_standalone.py
+python open_access_analysis_standalone.py --no-gui
 python open_access_analysis_standalone.py --data-dir "D:\Master Data\102026" --admin-level circle --format auto
 python open_access_analysis_standalone.py --mode full --data-dir "D:\Master Data\102026" --force-refresh
 ```

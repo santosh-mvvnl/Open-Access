@@ -54,7 +54,8 @@ from openpyxl.utils import get_column_letter
 
 # ----------------- CONFIGURABLE DEFAULTS (ENV-OVERRIDABLE, RULE #9 & #13.9) -----------------
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_MASTER_DATA_DIR = os.environ.get("OA_MASTER_DATA_DIR", r"D:\Master Data\102026")
+DEFAULT_MASTER_DATA_DIR = os.environ.get("OA_MASTER_DATA_DIR", None)
+BROWSE_INITIAL_DIR = os.environ.get("OA_BROWSE_INITIAL_DIR", r"D:\Master Data")
 DEFAULT_MAPPING_PATH = os.environ.get(
     "OA_DIVISION_MAPPING_PATH",
     r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx",
@@ -940,16 +941,72 @@ def _split_arg(val: Optional[str]) -> List[str]:
     return [x.strip() for x in val.split(",") if x.strip()]
 
 
+# ----------------- INTERACTIVE MASTER DATA SELECTION -----------------
+def prompt_for_master_data_dir(initial_dir: str = BROWSE_INITIAL_DIR, use_gui: bool = True) -> Optional[str]:
+    """
+    Interactively prompts the user to select the monthly Master Data folder:
+    1. Tries native Windows folder picker (tkinter) when use_gui=True.
+    2. Falls back cleanly to a CMD input() prompt (strips surrounding quotes from dragged paths).
+    Returns normalized directory path, or None if cancelled/EOF.
+    """
+    if use_gui and sys.stdin and sys.stdin.isatty():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            start_dir = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else os.path.expanduser("~")
+            print("[PROMPT] Opening folder picker dialog to select Master Data folder...")
+            selected = filedialog.askdirectory(
+                initialdir=start_dir,
+                title="Select Master Data Month Folder (e.g. 102026)",
+            )
+            root.destroy()
+            if selected:
+                return os.path.normpath(selected)
+            print("[INFO] Folder picker cancelled; enter path below or type 'q' to quit.")
+        except Exception as e:
+            print(f"[INFO] GUI folder picker unavailable ({e}); falling back to CMD prompt.")
+
+    while True:
+        try:
+            raw = input("Enter Master Data folder path (e.g. D:\\Master Data\\102026) or 'q' to quit: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        cleaned = raw.strip('"').strip("'").strip()
+        if not cleaned:
+            print("[WARN] Folder path cannot be empty.")
+            continue
+        if cleaned.lower() in ("q", "quit", "exit"):
+            return None
+        norm = os.path.normpath(cleaned)
+        if os.path.isdir(norm):
+            return norm
+        print(f"[WARN] Directory not found: {norm}. Please try again.")
+
+
+def prompt_for_mode() -> str:
+    """Interactively asks user to choose OA Register vs Full Statewide Summary (default: oa)."""
+    try:
+        choice = input("Select mode — [1] Open Access Register (default) | [2] Full Statewide Summary: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return "oa"
+    return "full" if choice == "2" or choice.lower() == "full" else "oa"
+
+
 # ----------------- MAIN CLI ENTRYPOINT -----------------
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Standalone Open Access & Billing Revenue Analysis (DuckDB + Tiered Excel/CSV Exports)"
     )
-    parser.add_argument("--data-dir", default=DEFAULT_MASTER_DATA_DIR, help="Path to monthly master data folder (e.g. D:\\Master Data\\102026)")
+    parser.add_argument("--data-dir", default=DEFAULT_MASTER_DATA_DIR, help="Path to monthly master data folder (if omitted, prompts interactively)")
+    parser.add_argument("--no-gui", action="store_true", help="Skip tkinter folder picker and use CMD text prompt when --data-dir is omitted")
     parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_PATH, help="Path to UPPCL Division Code Mapping.xlsx")
     parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Directory for ZSTD Parquet caches")
     parser.add_argument("--parquet", default=None, help="Optional explicit Parquet file (bypasses source directory scan)")
-    parser.add_argument("--mode", choices=["oa", "full"], default="oa", help="Dataset mode: oa (Open Access register) or full (statewide division summary)")
+    parser.add_argument("--mode", choices=["oa", "full"], default=None, help="Dataset mode: oa (Open Access register) or full (statewide division summary)")
     parser.add_argument("--month", default=None, help="Override master month (01-12)")
     parser.add_argument("--year", default=None, help="Override master year (YYYY)")
     parser.add_argument("--admin-level", choices=["discom", "zone", "circle", "division"], default="division", help="Admin hierarchy summary level")
@@ -977,15 +1034,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     t_total = time.perf_counter()
 
-    period = parse_folder_period(args.data_dir)
+    print("=" * 78)
+    print("OPEN ACCESS & BILLING REVENUE ANALYSIS — STANDALONE DUCKDB RUNNER")
+    print("=" * 78)
+
+    # Ask user to select master data folder if neither --data-dir nor --parquet was passed
+    if not args.data_dir and not args.parquet:
+        selected_dir = prompt_for_master_data_dir(
+            initial_dir=BROWSE_INITIAL_DIR,
+            use_gui=(not args.no_gui),
+        )
+        if not selected_dir:
+            print("[CANCELLED] No Master Data folder selected. Exiting.")
+            return 0
+        args.data_dir = selected_dir
+
+    # Ask for mode interactively only when user had to select the folder and didn't pass --mode
+    if args.mode is None:
+        if sys.stdin and sys.stdin.isatty() and not args.parquet:
+            args.mode = prompt_for_mode()
+        else:
+            args.mode = "oa"
+
+    period_src = args.data_dir if args.data_dir else os.path.basename(args.parquet or "")
+    period = parse_folder_period(period_src)
     month = f"{int(args.month):02d}" if args.month else period["month"]
     year = args.year.strip() if args.year else period["year"]
     period_display = f"{MONTH_NAMES.get(month, month)} {year}"
     period_tag = f"{month}{year}"
 
-    print("=" * 78)
-    print("OPEN ACCESS & BILLING REVENUE ANALYSIS — STANDALONE DUCKDB RUNNER")
-    print("=" * 78)
+    print(f"Master Source: {args.parquet if args.parquet else args.data_dir}")
     print(f"Period       : {period_display}")
     print(f"Mode         : {args.mode.upper()}")
     print(f"Admin Level  : {args.admin_level.upper()} (subtotals={'ON' if not args.no_subtotals else 'OFF'})")

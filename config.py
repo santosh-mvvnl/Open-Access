@@ -13,7 +13,7 @@ from typing import Dict, List, Any, Optional
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # ----------------- PATHS (ENV-OVERRIDABLE) -----------------
-DEFAULT_MASTER_DATA_DIR: str = os.environ.get("OA_MASTER_DATA_DIR", r"D:\Master Data\102026")
+DEFAULT_MASTER_DATA_DIR: str = os.environ.get("OA_MASTER_DATA_DIR", "")
 DEFAULT_MAPPING_PATH: str = os.environ.get(
     "OA_DIVISION_MAPPING_PATH",
     r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"

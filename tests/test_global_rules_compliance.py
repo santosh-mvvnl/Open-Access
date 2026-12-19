@@ -243,6 +243,28 @@ class TestDuckDBEngineAndParity(unittest.TestCase):
 
 
 class TestStandaloneScriptAndRealCache(unittest.TestCase):
+    def test_no_hardcoded_default_master_dir(self):
+        # Without env override, config.DEFAULT_MASTER_DATA_DIR is empty so user is prompted
+        if "OA_MASTER_DATA_DIR" not in os.environ:
+            from config import DEFAULT_MASTER_DATA_DIR
+            self.assertEqual(DEFAULT_MASTER_DATA_DIR, "")
+
+    def test_standalone_prompts_and_cancels_cleanly(self):
+        script = os.path.join(PROJECT_ROOT, "open_access_analysis_standalone.py")
+        env = dict(os.environ)
+        env.pop("OA_MASTER_DATA_DIR", None)
+        proc = subprocess.run(
+            [sys.executable, script, "--no-gui"],
+            input="q\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+        self.assertIn("Enter Master Data folder path", proc.stdout)
+        self.assertIn("[CANCELLED]", proc.stdout)
+
     def test_real_oa_parquet_parity_and_standalone_cli(self):
         pq = os.path.join(PROJECT_ROOT, "data_cache", "102026_oa_dataset.parquet")
         if not os.path.exists(pq):

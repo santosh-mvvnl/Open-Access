@@ -176,13 +176,23 @@ def open_native_folder_browser() -> None:
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
+        init_dir = st.session_state.folder_path if (st.session_state.folder_path and os.path.isdir(st.session_state.folder_path)) else BROWSE_INITIAL_DIR
+        if init_dir and not os.path.isdir(init_dir):
+            init_dir = os.path.expanduser("~")
         selected = filedialog.askdirectory(
-            initialdir=BROWSE_INITIAL_DIR,
+            initialdir=init_dir,
             title="Select Master Data Month Folder",
         )
         root.destroy()
         if selected:
-            st.session_state.folder_path = os.path.normpath(selected)
+            new_path = os.path.normpath(selected)
+            if new_path != st.session_state.folder_path:
+                st.session_state.folder_path = new_path
+                st.session_state.oa_df = None
+                st.session_state.full_master_df = None
+                st.session_state.last_loaded_oa_folder = ""
+                st.session_state.last_loaded_full_folder = ""
+                reset_all_filters()
             st.rerun()
     except Exception as e:
         st.warning(f"Could not open native folder browser: {e}")
@@ -213,17 +223,25 @@ with p_col1:
     folder_input = st.text_input(
         "Master Data Folder Path:",
         value=st.session_state.folder_path,
-        placeholder=DEFAULT_MASTER_DATA_DIR,
+        placeholder="Select or enter Master Data folder (e.g. D:\\Master Data\\102026)",
         label_visibility="collapsed",
     )
-    if folder_input != st.session_state.folder_path:
-        st.session_state.folder_path = folder_input
+    if folder_input.strip() != st.session_state.folder_path:
+        st.session_state.folder_path = folder_input.strip()
+        st.session_state.oa_df = None
+        st.session_state.full_master_df = None
+        st.session_state.last_loaded_oa_folder = ""
+        st.session_state.last_loaded_full_folder = ""
+        reset_all_filters()
 
 with p_col2:
     if st.button("📂 Browse", use_container_width=True, help="Select folder using Windows Folder Browser"):
         open_native_folder_browser()
 
-period_info = parse_folder_period(st.session_state.folder_path)
+has_selected_folder = bool(st.session_state.folder_path and st.session_state.folder_path.strip())
+period_info = parse_folder_period(st.session_state.folder_path) if has_selected_folder else {
+    "month": "01", "year": "2026", "month_name": "", "display": "Not Selected"
+}
 
 with p_col3:
     st.markdown(f"""
@@ -299,16 +317,36 @@ effective_month = override_m
 effective_year = override_y.strip()
 effective_period_key = f"{effective_month}{effective_year}"
 
-# Data Ingestion
+# Data Ingestion — never auto-load until the user explicitly selects a Master Data folder
 is_oa_mode = (st.session_state.data_scope_mode == "oa")
 active_cache_obj = st.session_state.oa_df if is_oa_mode else st.session_state.full_master_df
 last_folder_key = "last_loaded_oa_folder" if is_oa_mode else "last_loaded_full_folder"
-should_load = (
-    btn_load
-    or btn_refresh
-    or (active_cache_obj is None)
-    or (st.session_state[last_folder_key] != st.session_state.folder_path)
+
+if not has_selected_folder:
+    if btn_load or btn_refresh:
+        st.warning("⚠️ Please select a Master Data folder first using **📂 Browse** or by entering the folder path above.")
+    st.info(
+        "📂 **Select Master Data Folder to Begin**\n\n"
+        "Click **📂 Browse** (or type the monthly Master Data folder path such as `D:\\Master Data\\102026`), "
+        "choose your **Master Data Scope Mode** above, and click **🚀 Load Data**."
+    )
+    st.stop()
+
+folder_changed_after_load = (
+    active_cache_obj is not None
+    and st.session_state[last_folder_key] != st.session_state.folder_path
 )
+should_load = btn_load or btn_refresh or (
+    active_cache_obj is None and st.session_state[last_folder_key] == st.session_state.folder_path and st.session_state[last_folder_key] != ""
+)
+
+# Also trigger load cleanly when user switches scope mode AFTER already loading this folder in the other mode
+if (
+    not should_load
+    and active_cache_obj is None
+    and (st.session_state.last_loaded_oa_folder == st.session_state.folder_path or st.session_state.last_loaded_full_folder == st.session_state.folder_path)
+):
+    should_load = True
 
 if should_load:
     if not os.path.exists(st.session_state.folder_path):
@@ -360,7 +398,7 @@ if should_load:
 df_full = st.session_state.oa_df if is_oa_mode else st.session_state.full_master_df
 
 if df_full is None or df_full.empty:
-    st.info("👆 Click **'🚀 Load Data'** above to ingest and analyze authentic monthly master records.")
+    st.info(f"📁 Selected folder: `{st.session_state.folder_path}` — Click **🚀 Load Data** above to ingest and analyze authentic monthly master records.")
     st.stop()
 
 is_summary_mode = is_summary_dataframe(df_full)
