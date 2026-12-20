@@ -344,5 +344,119 @@ class TestStandaloneScriptAndRealCache(unittest.TestCase):
         self.assertEqual(calculate_kpi_summary(out)["billed_consumers"], 458)
 
 
+class TestRules1412And15(unittest.TestCase):
+    def test_host_aware_duckdb_resource_sizing_and_overrides(self):
+        from config import compute_duckdb_resource_limits, detect_host_resources
+        host = detect_host_resources()
+        self.assertGreaterEqual(host["cpu_cores"], 1)
+        self.assertGreater(host["total_ram_bytes"], 0)
+        self.assertGreater(host["avail_ram_bytes"], 0)
+        self.assertGreater(host["free_disk_bytes"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            limits = compute_duckdb_resource_limits(
+                threads_override=2,
+                memory_limit_override="1GiB",
+                temp_dir_override=tmp,
+                max_temp_size_override="2GiB",
+            )
+            self.assertEqual(limits["threads"], 2)
+            self.assertEqual(limits["memory_limit"], "1GiB")
+            self.assertEqual(limits["temp_directory"], tmp)
+            self.assertEqual(limits["max_temp_directory_size"], "2GiB")
+            self.assertFalse(limits["enable_external_file_cache"])
+
+            con = create_duckdb_connection(
+                threads=2, memory_limit="1GiB", temp_dir=tmp, max_temp_size="2GiB"
+            )
+            try:
+                ext_cache = con.execute("SELECT current_setting('enable_external_file_cache')").fetchone()[0]
+                pres_order = con.execute("SELECT current_setting('preserve_insertion_order')").fetchone()[0]
+                self.assertFalse(bool(ext_cache))
+                self.assertFalse(bool(pres_order))
+            finally:
+                con.close()
+
+    def test_single_pass_vs_batched_aggregation_parity(self):
+        from duckdb_oa_engine import aggregate_files_batched_duckdb
+        import gzip
+        with tempfile.TemporaryDirectory() as tmp:
+            file_rows = []
+            for idx in range(3):
+                p = os.path.join(tmp, f"DIV30000{idx+1}_OCT_2026.csv.gz")
+                rows = [
+                    "DIV_CODE,LAST_BILL_DATE,CONSUMPTION_CURR_MNTH,CURRENT_ASSESSMENT,CA_EX_SUBS,TOTAL_PAY_AMT,TOTAL_OUTSTANDING,MTR_CONFIG_TY_CD,CMPRESYS_CODE",
+                    f"DIV300001,15-OCT-2026,{100*(idx+1)},{500*(idx+1)},{450*(idx+1)},{200*(idx+1)},{50*(idx+1)},OA-HTNEW-TOD,MD01",
+                    f"DIV300002,10-AUG-2026,{50*(idx+1)},{300*(idx+1)},{280*(idx+1)},0,{300*(idx+1)},STANDARD,MV01",
+                ]
+                with gzip.open(p, "wt", encoding="utf-8") as gz:
+                    gz.write("\n".join(rows) + "\n")
+                file_rows.append({"filepath": p.replace("\\", "/"), "size_bytes": os.path.getsize(p)})
+
+            single = aggregate_files_batched_duckdb(file_rows, "10", "2026", discom="MVVNL", max_files_per_batch=10)
+            batched = aggregate_files_batched_duckdb(file_rows, "10", "2026", discom="MVVNL", max_files_per_batch=1)
+            pd.testing.assert_frame_equal(
+                single.sort_values("DIV_CODE").reset_index(drop=True),
+                batched.sort_values("DIV_CODE").reset_index(drop=True),
+            )
+            self.assertEqual(int(batched["total_consumers"].sum()), 6)
+            self.assertEqual(int(batched["billed_consumers"].sum()), 3)
+            self.assertEqual(int(batched["oa_consumers"].sum()), 3)
+            self.assertEqual(int(batched["smart_meter_consumers"].sum()), 3)
+
+    def test_no_hardcoded_default_mapping_path_and_import_inspectors(self):
+        from duckdb_oa_engine import inspect_import_folder, inspect_mapping_file
+        if "OA_DIVISION_MAPPING_PATH" not in os.environ:
+            from config import DEFAULT_MAPPING_PATH
+            self.assertEqual(DEFAULT_MAPPING_PATH, "")
+        self.assertFalse(inspect_import_folder("")["ok"])
+        self.assertFalse(inspect_mapping_file("")["ok"])
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_ext = os.path.join(tmp, "notes.txt")
+            with open(bad_ext, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            self.assertFalse(inspect_mapping_file(bad_ext)["ok"])
+
+    def test_standalone_prompts_mapping_and_prints_duckdb_limits(self):
+        script = os.path.join(PROJECT_ROOT, "open_access_analysis_standalone.py")
+        env = dict(os.environ)
+        env.pop("OA_MASTER_DATA_DIR", None)
+        env.pop("OA_DIVISION_MAPPING_PATH", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            # Valid data dir supplied, missing mapping file -> must prompt and cancel cleanly on 'q'
+            proc = subprocess.run(
+                [sys.executable, script, "--no-gui", "--data-dir", tmp],
+                input="q\n",
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("Enter Division Mapping Excel path", proc.stdout)
+            self.assertIn("[CANCELLED]", proc.stdout)
+
+        pq = os.path.join(PROJECT_ROOT, "data_cache", "102026_oa_dataset.parquet")
+        if os.path.exists(pq):
+            with tempfile.TemporaryDirectory() as tmp_out:
+                proc2 = subprocess.run(
+                    [
+                        sys.executable, script,
+                        "--parquet", pq, "--mode", "oa",
+                        "--duckdb-threads", "2", "--duckdb-memory-limit", "1GiB",
+                        "--format", "csv", "--output-dir", tmp_out,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+                self.assertEqual(proc2.returncode, 0, msg=proc2.stderr + "\n" + proc2.stdout)
+                self.assertIn("DuckDB Limits: RAM=1GiB | Threads=2", proc2.stdout)
+                self.assertIn("ExtCache=OFF", proc2.stdout)
+                self.assertIn("Audit Info", proc2.stdout)
+                self.assertIn("[PARITY OK]", proc2.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

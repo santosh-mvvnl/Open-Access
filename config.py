@@ -7,27 +7,237 @@ Conforms to Universal Agent Rules (global.md):
 All filesystem paths and operational thresholds support environment-variable overrides.
 """
 
+import ctypes
+import math
 import os
+import re
+import shutil
+import sys
 from typing import Dict, List, Any, Optional
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
-# ----------------- PATHS (ENV-OVERRIDABLE) -----------------
+# ----------------- PATHS (ENV-OVERRIDABLE; NO SILENT AUTO-IMPORT, RULE #15) -----------------
 DEFAULT_MASTER_DATA_DIR: str = os.environ.get("OA_MASTER_DATA_DIR", "")
-DEFAULT_MAPPING_PATH: str = os.environ.get(
-    "OA_DIVISION_MAPPING_PATH",
-    r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"
-)
+DEFAULT_MAPPING_PATH: str = os.environ.get("OA_DIVISION_MAPPING_PATH", "")
 CACHE_DIR: str = os.environ.get("OA_CACHE_DIR", os.path.join(PROJECT_ROOT, "data_cache"))
 OUTPUT_DIR: str = os.environ.get("OA_OUTPUT_DIR", os.path.join(PROJECT_ROOT, "output"))
+DEFAULT_TEMP_SPILL_DIR: str = os.environ.get(
+    "DUCKDB_TEMP_DIR", os.path.join(PROJECT_ROOT, "temp", "duckdb_spill")
+)
 BROWSE_INITIAL_DIR: str = os.environ.get("OA_BROWSE_INITIAL_DIR", r"D:\Master Data")
+MAPPING_BROWSE_INITIAL_DIR: str = os.environ.get(
+    "OA_MAPPING_BROWSE_INITIAL_DIR", r"D:\Division Name Mapping"
+)
 
-# ----------------- DUCKDB & INGESTION SETTINGS (RULE #14) -----------------
-DUCKDB_THREADS: int = int(os.environ.get("OA_DUCKDB_THREADS", max(1, os.cpu_count() or 4)))
+# ----------------- DUCKDB & INGESTION SETTINGS (RULE #14 & #14.12) -----------------
 PARQUET_COMPRESSION: str = os.environ.get("OA_PARQUET_COMPRESSION", "ZSTD")
 MIN_ARCHIVE_BYTES: int = int(os.environ.get("OA_MIN_ARCHIVE_BYTES", 500))
 DEFAULT_OA_SUBSTRING: str = os.environ.get("OA_CONFIG_SUBSTRING", "OA")
 DEFAULT_SMART_METER_SUBSTRING: str = os.environ.get("SMART_METER_SUBSTRING", "MD")
+DUCKDB_MEM_PER_THREAD_BYTES: int = int(0.75 * (1024 ** 3))
+DUCKDB_MIN_MEMORY_BYTES: int = 512 * (1024 ** 2)
+DUCKDB_MIN_TEMP_BYTES: int = 1 * (1024 ** 3)
+DUCKDB_EXPANSION_FACTOR: float = float(os.environ.get("OA_DUCKDB_EXPANSION_FACTOR", 4.0))
+
+
+def _format_bytes_duckdb(num_bytes: int) -> str:
+    """Formats integer byte counts as DuckDB-compatible MiB/GiB strings."""
+    b = max(1, int(num_bytes))
+    gib = 1024 ** 3
+    mib = 1024 ** 2
+    if b >= gib:
+        return f"{max(1, round(b / gib, 2)):g}GiB"
+    return f"{max(1, int(b // mib))}MiB"
+
+
+def format_bytes_human(num_bytes: float) -> str:
+    """Formats byte counts for audit transparency displays."""
+    val = max(0.0, float(num_bytes or 0.0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def parse_size_to_bytes(size_str: Optional[str]) -> Optional[int]:
+    """Parses DuckDB-style size strings (e.g. '4GiB', '2048MB', '500M') into bytes."""
+    if not size_str:
+        return None
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|KIB|K|MB|MIB|M|GB|GIB|G|TB|TIB|T)?\s*$", str(size_str), re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "B").upper()
+    mult = {
+        "B": 1,
+        "K": 1000, "KB": 1000, "KIB": 1024,
+        "M": 1000 ** 2, "MB": 1000 ** 2, "MIB": 1024 ** 2,
+        "G": 1000 ** 3, "GB": 1000 ** 3, "GIB": 1024 ** 3,
+        "T": 1000 ** 4, "TB": 1000 ** 4, "TIB": 1024 ** 4,
+    }.get(unit, 1)
+    return int(val * mult)
+
+
+def detect_host_resources(temp_dir: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Detects host CPU cores, total/available RAM, and free disk space for temp spilling (Rule #14.12).
+    Uses psutil if available, with OS stdlib fallbacks (Windows GlobalMemoryStatusEx, /proc/meminfo, os.sysconf).
+    """
+    cpu_cores = max(1, os.cpu_count() or 2)
+    total_ram: Optional[int] = None
+    avail_ram: Optional[int] = None
+    ram_source = "fallback"
+
+    try:
+        import psutil  # type: ignore
+        vm = psutil.virtual_memory()
+        total_ram = int(vm.total)
+        avail_ram = int(vm.available)
+        ram_source = "psutil"
+    except Exception:
+        pass
+
+    if total_ram is None or avail_ram is None:
+        if sys.platform.startswith("win"):
+            try:
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+                stat = _MEMORYSTATUSEX()
+                stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                    total_ram = int(stat.ullTotalPhys)
+                    avail_ram = int(stat.ullAvailPhys)
+                    ram_source = "GlobalMemoryStatusEx"
+            except Exception:
+                pass
+        elif os.path.exists("/proc/meminfo"):
+            try:
+                info: Dict[str, int] = {}
+                with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        parts = line.split(":")
+                        if len(parts) == 2:
+                            nums = parts[1].strip().split()
+                            if nums and nums[0].isdigit():
+                                info[parts[0].strip()] = int(nums[0]) * 1024
+                if "MemTotal" in info:
+                    total_ram = info["MemTotal"]
+                    avail_ram = info.get("MemAvailable", info.get("MemFree", total_ram // 2))
+                    ram_source = "/proc/meminfo"
+            except Exception:
+                pass
+        elif hasattr(os, "sysconf"):
+            try:
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                phys_pages = os.sysconf("SC_PHYS_PAGES")
+                avail_pages = os.sysconf("SC_AVPHYS_PAGES") if "SC_AVPHYS_PAGES" in os.sysconf_names else phys_pages // 2
+                total_ram = int(page_size * phys_pages)
+                avail_ram = int(page_size * avail_pages)
+                ram_source = "os.sysconf"
+            except Exception:
+                pass
+
+    if total_ram is None or total_ram <= 0:
+        total_ram = 2 * (1024 ** 3)
+    if avail_ram is None or avail_ram <= 0:
+        avail_ram = max(512 * (1024 ** 2), total_ram // 2)
+
+    target_temp = temp_dir or DEFAULT_TEMP_SPILL_DIR
+    probe_path = target_temp
+    while probe_path and not os.path.exists(probe_path):
+        parent = os.path.dirname(probe_path)
+        if parent == probe_path:
+            break
+        probe_path = parent
+    try:
+        free_disk = int(shutil.disk_usage(probe_path or PROJECT_ROOT).free)
+    except Exception:
+        free_disk = 4 * (1024 ** 3)
+
+    return {
+        "cpu_cores": cpu_cores,
+        "total_ram_bytes": total_ram,
+        "avail_ram_bytes": avail_ram,
+        "free_disk_bytes": free_disk,
+        "ram_source": ram_source,
+    }
+
+
+def compute_duckdb_resource_limits(
+    threads_override: Optional[int] = None,
+    memory_limit_override: Optional[str] = None,
+    temp_dir_override: Optional[str] = None,
+    max_temp_size_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Computes safe, host-aware DuckDB runtime resource limits per Rule #14.12:
+    - memory_limit = max(512 MiB, min(65% available RAM, 50% total RAM))
+    - threads bounded by CPU headroom (cores // 2) and ~0.75 GiB per thread
+    - max_temp_directory_size = max(1 GiB, 50% free disk)
+    Honors env vars: DUCKDB_THREADS, DUCKDB_MEMORY_LIMIT, DUCKDB_TEMP_DIR, DUCKDB_MAX_TEMP_SIZE
+    (with OA_DUCKDB_THREADS fallback) and explicit parameter/CLI overrides.
+    """
+    temp_dir = temp_dir_override or os.environ.get("DUCKDB_TEMP_DIR") or DEFAULT_TEMP_SPILL_DIR
+    os.makedirs(temp_dir, exist_ok=True)
+    host = detect_host_resources(temp_dir)
+
+    env_mem = memory_limit_override or os.environ.get("DUCKDB_MEMORY_LIMIT")
+    if env_mem:
+        mem_bytes = parse_size_to_bytes(env_mem) or max(
+            DUCKDB_MIN_MEMORY_BYTES,
+            min(int(host["avail_ram_bytes"] * 0.65), int(host["total_ram_bytes"] * 0.50)),
+        )
+        mem_limit_str = env_mem.strip()
+    else:
+        mem_bytes = max(
+            DUCKDB_MIN_MEMORY_BYTES,
+            min(int(host["avail_ram_bytes"] * 0.65), int(host["total_ram_bytes"] * 0.50)),
+        )
+        mem_limit_str = _format_bytes_duckdb(mem_bytes)
+
+    env_threads_raw = threads_override if threads_override is not None else (
+        os.environ.get("DUCKDB_THREADS") or os.environ.get("OA_DUCKDB_THREADS")
+    )
+    if env_threads_raw is not None and str(env_threads_raw).strip() != "":
+        threads = max(1, int(env_threads_raw))
+    else:
+        cpu_bound = max(1, host["cpu_cores"] // 2)
+        mem_bound = max(1, mem_bytes // DUCKDB_MEM_PER_THREAD_BYTES)
+        threads = max(1, min(cpu_bound, mem_bound))
+
+    env_temp_max = max_temp_size_override or os.environ.get("DUCKDB_MAX_TEMP_SIZE")
+    if env_temp_max:
+        max_temp_bytes = parse_size_to_bytes(env_temp_max) or max(DUCKDB_MIN_TEMP_BYTES, int(host["free_disk_bytes"] * 0.50))
+        max_temp_str = env_temp_max.strip()
+    else:
+        max_temp_bytes = max(DUCKDB_MIN_TEMP_BYTES, int(host["free_disk_bytes"] * 0.50))
+        max_temp_str = _format_bytes_duckdb(max_temp_bytes)
+
+    return {
+        "threads": threads,
+        "memory_limit": mem_limit_str,
+        "memory_limit_bytes": mem_bytes,
+        "temp_directory": temp_dir,
+        "max_temp_directory_size": max_temp_str,
+        "max_temp_directory_size_bytes": max_temp_bytes,
+        "enable_external_file_cache": False,
+        "host": host,
+    }
+
+
+DUCKDB_THREADS: int = compute_duckdb_resource_limits()["threads"]
 
 # ----------------- EXPORT THRESHOLDS (RULE #13.9) -----------------
 AUTO_EXCEL_MAX_ROWS: int = int(os.environ.get("AUTO_EXCEL_MAX_ROWS", 100_000))

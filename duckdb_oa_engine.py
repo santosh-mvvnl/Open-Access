@@ -28,11 +28,11 @@ from openpyxl.utils import get_column_letter
 
 from config import (
     CACHE_DIR,
-    DUCKDB_THREADS,
     PARQUET_COMPRESSION,
     MIN_ARCHIVE_BYTES,
     DEFAULT_OA_SUBSTRING,
     DEFAULT_SMART_METER_SUBSTRING,
+    DUCKDB_EXPANSION_FACTOR,
     AUTO_EXCEL_MAX_ROWS,
     AUTO_EXCEL_MAX_CELLS,
     STYLED_EXCEL_MAX_ROWS,
@@ -43,6 +43,8 @@ from config import (
     EXCEL_THEME,
     HIERARCHY_LEVEL_CHAINS,
     NUMERIC_METRIC_COLUMNS,
+    compute_duckdb_resource_limits,
+    format_bytes_human,
 )
 from open_access_schema import (
     DISCOMS,
@@ -62,13 +64,121 @@ _ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
 _NUM_TO_MONTH_SHORT: Dict[str, str] = {v: k for k, v in MONTH_SHORT_TO_NUM.items()}
 
 
-# ----------------- DUCKDB CONNECTION & SQL HELPERS -----------------
-def create_duckdb_connection(db_path: str = ":memory:", threads: Optional[int] = None) -> duckdb.DuckDBPyConnection:
-    """Creates a configured DuckDB connection (Rule #14)."""
+# ----------------- DUCKDB CONNECTION, RESOURCE SIZING & SQL HELPERS (RULE #14.12) -----------------
+def create_duckdb_connection(
+    db_path: str = ":memory:",
+    threads: Optional[int] = None,
+    memory_limit: Optional[str] = None,
+    temp_dir: Optional[str] = None,
+    max_temp_size: Optional[str] = None,
+) -> duckdb.DuckDBPyConnection:
+    """
+    Creates a host-aware DuckDB connection per Rule #14.12:
+    - Dynamic memory_limit, threads, and max_temp_directory_size scaled from host RAM/CPU/disk
+    - Explicit auto-created temp_directory (git-ignored) for safe disk spilling
+    - enable_external_file_cache = false & preserve_insertion_order = false
+    """
+    limits = compute_duckdb_resource_limits(
+        threads_override=threads,
+        memory_limit_override=memory_limit,
+        temp_dir_override=temp_dir,
+        max_temp_size_override=max_temp_size,
+    )
+    spill_dir = limits["temp_directory"].replace("\\", "/")
     con = duckdb.connect(database=db_path)
     con.execute("SET preserve_insertion_order = false;")
-    con.execute(f"SET threads TO {int(threads or DUCKDB_THREADS)};")
+    con.execute("SET enable_external_file_cache = false;")
+    con.execute(f"SET threads TO {int(limits['threads'])};")
+    con.execute(f"SET memory_limit = {_sql_escape_literal(limits['memory_limit'])};")
+    con.execute(f"SET temp_directory = {_sql_escape_literal(spill_dir)};")
+    con.execute(f"SET max_temp_directory_size = {_sql_escape_literal(limits['max_temp_directory_size'])};")
     return con
+
+
+def _is_schema_mismatch_error(err: Exception) -> bool:
+    """Detects DuckDB CSV schema/column-mismatch errors where union_by_name=true fallback is warranted."""
+    msg = str(err).lower()
+    return any(tok in msg for tok in ("column", "mismatch", "schema", "binder error", "different number of"))
+
+
+def plan_file_batches(
+    file_rows: List[Dict[str, Any]],
+    memory_limit_bytes: Optional[int] = None,
+    max_files_per_batch: Optional[int] = None,
+) -> List[List[str]]:
+    """
+    Dynamically splits compressed master files into RAM-scaled batches (Rule #14.12).
+    Uses ~35% of DuckDB memory_limit divided by DUCKDB_EXPANSION_FACTOR as batch compressed-size budget.
+    """
+    if not file_rows:
+        return []
+    mem_bytes = memory_limit_bytes or compute_duckdb_resource_limits()["memory_limit_bytes"]
+    budget_bytes = max(16 * (1024 ** 2), int((mem_bytes * 0.35) / max(1.0, DUCKDB_EXPANSION_FACTOR)))
+
+    batches: List[List[str]] = []
+    cur_batch: List[str] = []
+    cur_bytes = 0
+    for rec in file_rows:
+        fp = str(rec["filepath"])
+        sz = max(0, int(rec.get("size_bytes", 0) or (float(rec.get("size_mb", 0.0)) * 1024 * 1024)))
+        limit_hit = (max_files_per_batch is not None and len(cur_batch) >= max_files_per_batch)
+        if cur_batch and ((cur_bytes + sz > budget_bytes) or limit_hit):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_bytes = 0
+        cur_batch.append(fp)
+        cur_bytes += sz
+    if cur_batch:
+        batches.append(cur_batch)
+    return batches
+
+
+def inspect_import_folder(base_dir: str) -> Dict[str, Any]:
+    """Validates and summarizes a Master Data folder for Rule #15 audit transparency."""
+    if not base_dir or not str(base_dir).strip():
+        return {"ok": False, "error": "No Master Data folder selected.", "path": "", "file_count": 0, "total_bytes": 0, "total_human": "0 B"}
+    norm = os.path.normpath(str(base_dir).strip())
+    if not os.path.exists(norm):
+        return {"ok": False, "error": f"Folder not found: {norm}", "path": norm, "file_count": 0, "total_bytes": 0, "total_human": "0 B"}
+    if not os.path.isdir(norm):
+        return {"ok": False, "error": f"Path is not a directory: {norm}", "path": norm, "file_count": 0, "total_bytes": 0, "total_human": "0 B"}
+    cat = discover_master_files(norm)
+    if cat.empty:
+        return {"ok": False, "error": f"No valid .csv.gz master archives found in: {norm}", "path": norm, "file_count": 0, "total_bytes": 0, "total_human": "0 B"}
+    total_bytes = int(sum(os.path.getsize(fp) for fp in cat["filepath"] if os.path.exists(fp)))
+    return {
+        "ok": True,
+        "error": "",
+        "path": norm,
+        "file_count": len(cat),
+        "discoms": sorted(cat["discom"].unique().tolist()),
+        "total_bytes": total_bytes,
+        "total_human": format_bytes_human(total_bytes),
+    }
+
+
+def inspect_mapping_file(mapping_path: str) -> Dict[str, Any]:
+    """Validates and summarizes a Division Mapping Excel workbook for Rule #15 audit transparency."""
+    if not mapping_path or not str(mapping_path).strip():
+        return {"ok": False, "error": "No Division Mapping workbook selected.", "path": "", "size_bytes": 0, "size_human": "0 B"}
+    norm = os.path.normpath(str(mapping_path).strip())
+    if not os.path.exists(norm):
+        return {"ok": False, "error": f"Mapping file not found: {norm}", "path": norm, "size_bytes": 0, "size_human": "0 B"}
+    if not os.path.isfile(norm):
+        return {"ok": False, "error": f"Mapping path is not a file: {norm}", "path": norm, "size_bytes": 0, "size_human": "0 B"}
+    ext = os.path.splitext(norm)[1].lower()
+    if ext not in (".xlsx", ".xls", ".xlsm"):
+        return {"ok": False, "error": f"Unsupported mapping file extension '{ext}'. Expected .xlsx or .xls.", "path": norm, "size_bytes": 0, "size_human": "0 B"}
+    size_bytes = os.path.getsize(norm)
+    if size_bytes <= 0:
+        return {"ok": False, "error": f"Mapping file is empty: {norm}", "path": norm, "size_bytes": 0, "size_human": "0 B"}
+    return {
+        "ok": True,
+        "error": "",
+        "path": norm,
+        "size_bytes": size_bytes,
+        "size_human": format_bytes_human(size_bytes),
+    }
 
 
 def _sql_escape_literal(val: str) -> str:
@@ -414,7 +524,7 @@ def load_or_extract_oa_dataset(
     if file_catalog.empty:
         return pd.DataFrame()
 
-    div_map = load_division_mapping(mapping_path)
+    div_map = load_division_mapping(mapping_path) if mapping_path else {}
     extracted_dfs = []
     oa_pattern = f"%{DEFAULT_OA_SUBSTRING.upper()}%"
 
@@ -429,33 +539,43 @@ def load_or_extract_oa_dataset(
         if not flist:
             continue
 
+        file_rows = group.to_dict("records")
+        batches = plan_file_batches(file_rows)
         con = create_duckdb_connection()
         try:
-            query = """
-                SELECT *
-                FROM read_csv_auto(?, all_varchar=true)
-                WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?
-            """
-            discom_df = con.execute(query, [flist, oa_pattern]).df()
-            if not discom_df.empty:
-                extracted_dfs.append(discom_df)
-        except Exception as e:
-            print(f"Batch read warning for {discom}: {e}; retrying file-by-file.")
-            sub_dfs = []
-            for single_f in flist:
+            for batch in batches:
+                query = """
+                    SELECT *
+                    FROM read_csv_auto(?, all_varchar=true)
+                    WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?
+                """
                 try:
-                    q_single = """
-                        SELECT *
-                        FROM read_csv_auto(?, all_varchar=true)
-                        WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?
-                    """
-                    s_df = con.execute(q_single, [single_f, oa_pattern]).df()
-                    if not s_df.empty:
-                        sub_dfs.append(s_df)
-                except Exception as file_err:
-                    print(f"  Skipping unreadable file {single_f}: {file_err}")
-            if sub_dfs:
-                extracted_dfs.append(pd.concat(sub_dfs, ignore_index=True))
+                    batch_df = con.execute(query, [batch, oa_pattern]).df()
+                    if not batch_df.empty:
+                        extracted_dfs.append(batch_df)
+                except Exception as e:
+                    if _is_schema_mismatch_error(e):
+                        try:
+                            q_union = """
+                                SELECT *
+                                FROM read_csv_auto(?, all_varchar=true, union_by_name=true)
+                                WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?
+                            """
+                            batch_df = con.execute(q_union, [batch, oa_pattern]).df()
+                            if not batch_df.empty:
+                                extracted_dfs.append(batch_df)
+                            continue
+                        except Exception as union_err:
+                            print(f"Schema-union fallback warning for {discom}: {union_err}; retrying file-by-file.")
+                    else:
+                        print(f"Batch read warning for {discom}: {e}; retrying file-by-file.")
+                    for single_f in batch:
+                        try:
+                            s_df = con.execute(query, [single_f, oa_pattern]).df()
+                            if not s_df.empty:
+                                extracted_dfs.append(s_df)
+                        except Exception as file_err:
+                            print(f"  Skipping unreadable file {single_f}: {file_err}")
         finally:
             con.close()
 
@@ -479,6 +599,105 @@ def load_or_extract_oa_dataset(
     return full_oa_df
 
 
+# ----------------- RAM-SCALED BATCHED AGGREGATION (RULE #14.12) -----------------
+def aggregate_files_batched_duckdb(
+    file_rows: List[Dict[str, Any]],
+    master_month: str,
+    master_year: str,
+    discom: str = "",
+    max_files_per_batch: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    RAM-scaled batched additive pre-aggregation across multiple .csv.gz files (Rule #14.12).
+    Pre-aggregates additive metrics (COUNT, SUM) per batch and rolls up identically in DuckDB.
+    Uses standard read_csv_auto by default; retries with union_by_name=true ONLY on schema mismatch.
+    """
+    if not file_rows:
+        return pd.DataFrame()
+
+    billed_expr = build_billed_flag_sql("LAST_BILL_DATE", master_month, master_year)
+    oa_pattern = f"%{DEFAULT_OA_SUBSTRING.upper()}%"
+    sm_pattern = f"%{DEFAULT_SMART_METER_SUBSTRING.upper()}%"
+
+    batches = plan_file_batches(file_rows, max_files_per_batch=max_files_per_batch)
+    batch_partials: List[pd.DataFrame] = []
+
+    con = create_duckdb_connection()
+    try:
+        for batch in batches:
+            sample_cols = _discover_csv_columns(batch[0])
+            smart_col = next(
+                (c for c in ("CMPRESYS_CODE", "CMPRESYS_CD", "PRESYS_CD") if c in sample_cols),
+                None,
+            )
+            sm_expr = (
+                f"CASE WHEN UPPER(COALESCE({_sql_quote_ident(smart_col)}, '')) LIKE ? THEN 1 ELSE 0 END"
+                if smart_col
+                else "0"
+            )
+            ordered_params: List[Any] = [oa_pattern] + ([sm_pattern] if smart_col else []) + [batch]
+
+            def _make_sql(union_by_name: bool = False) -> str:
+                union_clause = ", union_by_name=true" if union_by_name else ""
+                return f"""
+                    SELECT
+                        DIV_CODE,
+                        COUNT(*) AS total_consumers,
+                        CAST(SUM(CASE WHEN {billed_expr} THEN 1 ELSE 0 END) AS BIGINT) AS billed_consumers,
+                        SUM(COALESCE(TRY_CAST(CONSUMPTION_CURR_MNTH AS DOUBLE), 0.0)) AS sold_units_kwh,
+                        SUM(COALESCE(TRY_CAST(CURRENT_ASSESSMENT AS DOUBLE), 0.0)) AS current_assessment,
+                        SUM(COALESCE(TRY_CAST(CA_EX_SUBS AS DOUBLE), 0.0)) AS ca_ex_subs,
+                        CAST(SUM(CASE WHEN COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0) > 0 THEN 1 ELSE 0 END) AS BIGINT) AS payment_count,
+                        SUM(COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0)) AS payment_amount,
+                        SUM(COALESCE(TRY_CAST(TOTAL_OUTSTANDING AS DOUBLE), 0.0)) AS total_outstanding,
+                        CAST(SUM(CASE WHEN UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ? THEN 1 ELSE 0 END) AS BIGINT) AS oa_consumers,
+                        CAST(SUM({sm_expr}) AS BIGINT) AS smart_meter_consumers
+                    FROM read_csv_auto(?, all_varchar=true{union_clause})
+                    GROUP BY DIV_CODE
+                """
+
+            try:
+                part_df = con.execute(_make_sql(False), ordered_params).df()
+            except Exception as e:
+                if _is_schema_mismatch_error(e):
+                    part_df = con.execute(_make_sql(True), ordered_params).df()
+                else:
+                    raise
+            if not part_df.empty:
+                batch_partials.append(part_df)
+
+        if not batch_partials:
+            return pd.DataFrame()
+        if len(batch_partials) == 1:
+            rolled = batch_partials[0].copy()
+        else:
+            combined_parts = pd.concat(batch_partials, ignore_index=True)
+            con.register("_batch_parts", combined_parts)
+            rolled = con.execute("""
+                SELECT
+                    DIV_CODE,
+                    CAST(SUM(total_consumers) AS BIGINT) AS total_consumers,
+                    CAST(SUM(billed_consumers) AS BIGINT) AS billed_consumers,
+                    SUM(sold_units_kwh) AS sold_units_kwh,
+                    SUM(current_assessment) AS current_assessment,
+                    SUM(ca_ex_subs) AS ca_ex_subs,
+                    CAST(SUM(payment_count) AS BIGINT) AS payment_count,
+                    SUM(payment_amount) AS payment_amount,
+                    SUM(total_outstanding) AS total_outstanding,
+                    CAST(SUM(oa_consumers) AS BIGINT) AS oa_consumers,
+                    CAST(SUM(smart_meter_consumers) AS BIGINT) AS smart_meter_consumers
+                FROM _batch_parts
+                GROUP BY DIV_CODE
+                ORDER BY DIV_CODE
+            """).df()
+    finally:
+        con.close()
+
+    if discom:
+        rolled["DISCOM"] = discom
+    return rolled
+
+
 # ----------------- STATEWIDE FULL MASTER SUMMARY EXTRACTION & CACHE ENGINE -----------------
 def load_or_extract_full_master_summary(
     base_dir: str,
@@ -491,7 +710,7 @@ def load_or_extract_full_master_summary(
 ) -> pd.DataFrame:
     """
     Computes or loads the statewide division-level aggregated summary across all archives
-    using DuckDB vectorized SQL with dynamic period-aware BILLED_FLAG parsing (no hardcoded dates).
+    using RAM-scaled batched DuckDB SQL with dynamic period-aware BILLED_FLAG parsing.
     Caches as ZSTD-compressed Parquet via DuckDB COPY.
     """
     cache_file = get_parquet_cache_paths(base_dir, cache_dir=cache_dir)["full_summary"]
@@ -508,61 +727,26 @@ def load_or_extract_full_master_summary(
     if file_catalog.empty:
         return pd.DataFrame()
 
-    div_map = load_division_mapping(mapping_path)
+    div_map = load_division_mapping(mapping_path) if mapping_path else {}
     all_res = []
     discom_groups = list(file_catalog.groupby("discom"))
     total_groups = max(1, len(discom_groups))
-
-    billed_expr = build_billed_flag_sql("LAST_BILL_DATE", master_month, master_year)
-    oa_pattern = f"%{DEFAULT_OA_SUBSTRING.upper()}%"
-    sm_pattern = f"%{DEFAULT_SMART_METER_SUBSTRING.upper()}%"
 
     for idx, (discom, group) in enumerate(discom_groups):
         if progress_callback:
             progress_callback(idx / total_groups, f"Aggregating {discom} ({len(group)} division files)...")
 
-        flist = group["filepath"].tolist()
-        if not flist:
-            continue
-
-        sample_cols = _discover_csv_columns(flist[0])
-        smart_col = next(
-            (c for c in ("CMPRESYS_CODE", "CMPRESYS_CD", "PRESYS_CD") if c in sample_cols),
-            None,
-        )
-        sm_expr = (
-            f"CASE WHEN UPPER(COALESCE({_sql_quote_ident(smart_col)}, '')) LIKE ? THEN 1 ELSE 0 END"
-            if smart_col
-            else "0"
-        )
-        ordered_params: List[Any] = [oa_pattern] + ([sm_pattern] if smart_col else []) + [flist]
-
-        con = create_duckdb_connection()
-        q = f"""
-            SELECT
-                DIV_CODE,
-                COUNT(*) AS total_consumers,
-                SUM(CASE WHEN {billed_expr} THEN 1 ELSE 0 END) AS billed_consumers,
-                SUM(COALESCE(TRY_CAST(CONSUMPTION_CURR_MNTH AS DOUBLE), 0.0)) AS sold_units_kwh,
-                SUM(COALESCE(TRY_CAST(CURRENT_ASSESSMENT AS DOUBLE), 0.0)) AS current_assessment,
-                SUM(COALESCE(TRY_CAST(CA_EX_SUBS AS DOUBLE), 0.0)) AS ca_ex_subs,
-                SUM(CASE WHEN COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0) > 0 THEN 1 ELSE 0 END) AS payment_count,
-                SUM(COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0)) AS payment_amount,
-                SUM(COALESCE(TRY_CAST(TOTAL_OUTSTANDING AS DOUBLE), 0.0)) AS total_outstanding,
-                SUM(CASE WHEN UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ? THEN 1 ELSE 0 END) AS oa_consumers,
-                SUM({sm_expr}) AS smart_meter_consumers
-            FROM read_csv_auto(?, all_varchar=true)
-            GROUP BY DIV_CODE
-        """
-
         try:
-            df_d = con.execute(q, ordered_params).df()
-            df_d["DISCOM"] = discom
-            all_res.append(df_d)
+            df_d = aggregate_files_batched_duckdb(
+                group.to_dict("records"),
+                master_month=master_month,
+                master_year=master_year,
+                discom=str(discom),
+            )
+            if not df_d.empty:
+                all_res.append(df_d)
         except Exception as e:
             print(f"Error aggregating {discom}: {e}")
-        finally:
-            con.close()
 
     if not all_res:
         return pd.DataFrame()
@@ -733,7 +917,7 @@ def query_master_subset(
     finally:
         con.close()
 
-    div_map = load_division_mapping(mapping_path)
+    div_map = load_division_mapping(mapping_path) if mapping_path else {}
     return enrich_master_dataframe(df, master_month, master_year, div_map)
 
 

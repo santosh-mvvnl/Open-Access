@@ -29,7 +29,9 @@ import plotly.graph_objects as go
 
 from config import (
     DEFAULT_MASTER_DATA_DIR,
+    DEFAULT_MAPPING_PATH,
     BROWSE_INITIAL_DIR,
+    MAPPING_BROWSE_INITIAL_DIR,
     FILTER_DEFINITIONS,
     COLUMN_PRESETS,
     SUMMARY_VIEW_COLUMNS,
@@ -37,6 +39,7 @@ from config import (
     DEFAULT_PAGE_SIZE_OPTIONS,
     ADMIN_LEVEL_LABELS,
     HIERARCHY_LEVEL_CHAINS,
+    compute_duckdb_resource_limits,
     resolve_column,
 )
 from open_access_schema import (
@@ -48,6 +51,8 @@ from open_access_schema import (
 from duckdb_oa_engine import (
     load_or_extract_oa_dataset,
     load_or_extract_full_master_summary,
+    inspect_import_folder,
+    inspect_mapping_file,
     compute_omnidirectional_options_duckdb,
     filter_dataframe_duckdb,
     calculate_kpi_summary,
@@ -153,12 +158,14 @@ st.markdown("""
 # ----------------- SESSION STATE MANAGEMENT -----------------
 _DEFAULTS = {
     "folder_path": DEFAULT_MASTER_DATA_DIR,
+    "mapping_path": DEFAULT_MAPPING_PATH,
     "drilldown_filter": "All",
     "data_scope_mode": "oa",
     "oa_df": None,
     "full_master_df": None,
     "last_loaded_oa_folder": "",
     "last_loaded_full_folder": "",
+    "last_loaded_mapping": "",
     "last_loaded_period": "",
     "filter_states": {},
     "search_snapshots": {},
@@ -169,6 +176,14 @@ for _k, _v in _DEFAULTS.items():
 
 
 # ----------------- NATIVE FOLDER BROWSER -----------------
+def _invalidate_loaded_data() -> None:
+    st.session_state.oa_df = None
+    st.session_state.full_master_df = None
+    st.session_state.last_loaded_oa_folder = ""
+    st.session_state.last_loaded_full_folder = ""
+    reset_all_filters()
+
+
 def open_native_folder_browser() -> None:
     try:
         import tkinter as tk
@@ -188,14 +203,37 @@ def open_native_folder_browser() -> None:
             new_path = os.path.normpath(selected)
             if new_path != st.session_state.folder_path:
                 st.session_state.folder_path = new_path
-                st.session_state.oa_df = None
-                st.session_state.full_master_df = None
-                st.session_state.last_loaded_oa_folder = ""
-                st.session_state.last_loaded_full_folder = ""
-                reset_all_filters()
+                _invalidate_loaded_data()
             st.rerun()
     except Exception as e:
         st.warning(f"Could not open native folder browser: {e}")
+
+
+def open_native_mapping_browser() -> None:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        cur_parent = os.path.dirname(st.session_state.mapping_path) if st.session_state.mapping_path else ""
+        init_dir = cur_parent if (cur_parent and os.path.isdir(cur_parent)) else MAPPING_BROWSE_INITIAL_DIR
+        if init_dir and not os.path.isdir(init_dir):
+            init_dir = os.path.expanduser("~")
+        selected = filedialog.askopenfilename(
+            initialdir=init_dir,
+            title="Select UPPCL Division Code Mapping Workbook",
+            filetypes=[("Excel Workbooks", "*.xlsx *.xls *.xlsm"), ("All Files", "*.*")],
+        )
+        root.destroy()
+        if selected:
+            new_map = os.path.normpath(selected)
+            if new_map != st.session_state.mapping_path:
+                st.session_state.mapping_path = new_map
+                _invalidate_loaded_data()
+            st.rerun()
+    except Exception as e:
+        st.warning(f"Could not open native file browser: {e}")
 
 
 def reset_all_filters() -> None:
@@ -228,17 +266,40 @@ with p_col1:
     )
     if folder_input.strip() != st.session_state.folder_path:
         st.session_state.folder_path = folder_input.strip()
-        st.session_state.oa_df = None
-        st.session_state.full_master_df = None
-        st.session_state.last_loaded_oa_folder = ""
-        st.session_state.last_loaded_full_folder = ""
-        reset_all_filters()
+        _invalidate_loaded_data()
 
 with p_col2:
-    if st.button("📂 Browse", use_container_width=True, help="Select folder using Windows Folder Browser"):
+    if st.button("📂 Browse Data", use_container_width=True, help="Select Master Data folder using Windows Folder Browser"):
         open_native_folder_browser()
 
+# Rule #15: Explicit Division Mapping Workbook Selection (no silent auto-import)
+m_col1, m_col2, m_col3 = st.columns([4.7, 1.5, 3.7])
+with m_col1:
+    mapping_input = st.text_input(
+        "Division Mapping Workbook Path:",
+        value=st.session_state.mapping_path,
+        placeholder="Select Division Mapping workbook (.xlsx) — e.g. D:\\Division Name Mapping\\UPPCL Division Code Mapping.xlsx",
+        label_visibility="collapsed",
+    )
+    if mapping_input.strip() != st.session_state.mapping_path:
+        st.session_state.mapping_path = mapping_input.strip()
+        _invalidate_loaded_data()
+
+with m_col2:
+    if st.button("📄 Browse Mapping", use_container_width=True, help="Select Division Mapping Excel file"):
+        open_native_mapping_browser()
+
+duckdb_limits = compute_duckdb_resource_limits()
+with m_col3:
+    st.markdown(f"""
+    <div style="background: #0F172A; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; height: 38px; display: flex; align-items: center; justify-content: space-between; font-size: 0.74rem; color: #94A3B8;">
+        <span>DuckDB Host Limits:</span>
+        <span style="color: #38BDF8; font-weight: 600;">{duckdb_limits['memory_limit']} RAM • {duckdb_limits['threads']}T • Spill {duckdb_limits['max_temp_directory_size']}</span>
+    </div>
+    """, unsafe_allow_html=True)
+
 has_selected_folder = bool(st.session_state.folder_path and st.session_state.folder_path.strip())
+has_selected_mapping = bool(st.session_state.mapping_path and st.session_state.mapping_path.strip())
 period_info = parse_folder_period(st.session_state.folder_path) if has_selected_folder else {
     "month": "01", "year": "2026", "month_name": "", "display": "Not Selected"
 }
@@ -322,19 +383,40 @@ is_oa_mode = (st.session_state.data_scope_mode == "oa")
 active_cache_obj = st.session_state.oa_df if is_oa_mode else st.session_state.full_master_df
 last_folder_key = "last_loaded_oa_folder" if is_oa_mode else "last_loaded_full_folder"
 
-if not has_selected_folder:
+if not has_selected_folder or not has_selected_mapping:
+    missing_items = []
+    if not has_selected_folder:
+        missing_items.append("**Master Data folder** (click **📂 Browse Data**)")
+    if not has_selected_mapping:
+        missing_items.append("**Division Mapping workbook (.xlsx)** (click **📄 Browse Mapping**)")
     if btn_load or btn_refresh:
-        st.warning("⚠️ Please select a Master Data folder first using **📂 Browse** or by entering the folder path above.")
+        st.warning("⚠️ Please select: " + " and ".join(missing_items) + " before loading.")
     st.info(
-        "📂 **Select Master Data Folder to Begin**\n\n"
-        "Click **📂 Browse** (or type the monthly Master Data folder path such as `D:\\Master Data\\102026`), "
-        "choose your **Master Data Scope Mode** above, and click **🚀 Load Data**."
+        "📂 **Select Required Data Sources to Begin (Rule #15)**\n\n"
+        "1. Select the monthly **Master Data folder** (click **📂 Browse Data** or enter path).\n"
+        "2. Select the **Division Mapping Excel workbook** (click **📄 Browse Mapping** or enter path).\n"
+        "3. Choose your **Master Data Scope Mode** above and click **🚀 Load Data**."
     )
     st.stop()
 
+folder_audit = inspect_import_folder(st.session_state.folder_path)
+mapping_audit = inspect_mapping_file(st.session_state.mapping_path)
+if not folder_audit["ok"] or not mapping_audit["ok"]:
+    if not folder_audit["ok"]:
+        st.error(f"Master Data Folder Error: {folder_audit['error']}")
+    if not mapping_audit["ok"]:
+        st.error(f"Division Mapping Error: {mapping_audit['error']}")
+    st.stop()
+
+st.caption(
+    f"🔎 **Verified Imports:** Folder `{folder_audit['path']}` "
+    f"(**{format_in(folder_audit['file_count'])}** `.csv.gz` files, **{folder_audit['total_human']}**) • "
+    f"Mapping `{mapping_audit['path']}` (**{mapping_audit['size_human']}**)"
+)
+
 folder_changed_after_load = (
     active_cache_obj is not None
-    and st.session_state[last_folder_key] != st.session_state.folder_path
+    and (st.session_state[last_folder_key] != st.session_state.folder_path or st.session_state.last_loaded_mapping != st.session_state.mapping_path)
 )
 should_load = btn_load or btn_refresh or (
     active_cache_obj is None and st.session_state[last_folder_key] == st.session_state.folder_path and st.session_state[last_folder_key] != ""
@@ -349,51 +431,51 @@ if (
     should_load = True
 
 if should_load:
-    if not os.path.exists(st.session_state.folder_path):
-        st.error(f"Directory not found: `{st.session_state.folder_path}`. Please verify the folder path.")
-    else:
-        mode_label = "Open Access records" if is_oa_mode else "Full Statewide Division Summary"
-        with st.spinner(f"Ingesting authentic {mode_label} for {MONTH_NAMES.get(effective_month, '')} {effective_year}..."):
-            t0 = time.perf_counter()
-            pbar = st.progress(0.0)
-            st_text = st.empty()
+    mode_label = "Open Access records" if is_oa_mode else "Full Statewide Division Summary"
+    with st.spinner(f"Ingesting authentic {mode_label} for {MONTH_NAMES.get(effective_month, '')} {effective_year}..."):
+        t0 = time.perf_counter()
+        pbar = st.progress(0.0)
+        st_text = st.empty()
 
-            def progress_cb(frac: float, msg: str) -> None:
-                pbar.progress(min(max(float(frac), 0.0), 1.0))
-                st_text.text(msg)
+        def progress_cb(frac: float, msg: str) -> None:
+            pbar.progress(min(max(float(frac), 0.0), 1.0))
+            st_text.text(msg)
 
-            if is_oa_mode:
-                df_raw = load_or_extract_oa_dataset(
-                    base_dir=st.session_state.folder_path,
-                    master_month=effective_month,
-                    master_year=effective_year,
-                    progress_callback=progress_cb,
-                    force_refresh=btn_refresh,
-                )
-                st.session_state.oa_df = df_raw
-            else:
-                df_raw = load_or_extract_full_master_summary(
-                    base_dir=st.session_state.folder_path,
-                    master_month=effective_month,
-                    master_year=effective_year,
-                    progress_callback=progress_cb,
-                    force_refresh=btn_refresh,
-                )
-                st.session_state.full_master_df = df_raw
+        if is_oa_mode:
+            df_raw = load_or_extract_oa_dataset(
+                base_dir=st.session_state.folder_path,
+                master_month=effective_month,
+                master_year=effective_year,
+                progress_callback=progress_cb,
+                force_refresh=btn_refresh,
+                mapping_path=st.session_state.mapping_path,
+            )
+            st.session_state.oa_df = df_raw
+        else:
+            df_raw = load_or_extract_full_master_summary(
+                base_dir=st.session_state.folder_path,
+                master_month=effective_month,
+                master_year=effective_year,
+                progress_callback=progress_cb,
+                force_refresh=btn_refresh,
+                mapping_path=st.session_state.mapping_path,
+            )
+            st.session_state.full_master_df = df_raw
 
-            pbar.empty()
-            st_text.empty()
-            elapsed_load = time.perf_counter() - t0
+        pbar.empty()
+        st_text.empty()
+        elapsed_load = time.perf_counter() - t0
 
-            if df_raw is None or df_raw.empty:
-                st.warning(f"No qualifying records found in `{st.session_state.folder_path}`.")
-            else:
-                st.session_state[last_folder_key] = st.session_state.folder_path
-                st.session_state.last_loaded_period = effective_period_key
-                n_items = len(df_raw) if is_oa_mode else int(df_raw["total_consumers"].sum())
-                unit_label = "OA records" if is_oa_mode else "consumers across UP"
-                reset_all_filters()
-                st.toast(f"Loaded {format_in(n_items)} {unit_label} in {elapsed_load:.2f}s!", icon="⚡")
+        if df_raw is None or df_raw.empty:
+            st.warning(f"No qualifying records found in `{st.session_state.folder_path}`.")
+        else:
+            st.session_state[last_folder_key] = st.session_state.folder_path
+            st.session_state.last_loaded_mapping = st.session_state.mapping_path
+            st.session_state.last_loaded_period = effective_period_key
+            n_items = len(df_raw) if is_oa_mode else int(df_raw["total_consumers"].sum())
+            unit_label = "OA records" if is_oa_mode else "consumers across UP"
+            reset_all_filters()
+            st.toast(f"Loaded {format_in(n_items)} {unit_label} in {elapsed_load:.2f}s!", icon="⚡")
 
 df_full = st.session_state.oa_df if is_oa_mode else st.session_state.full_master_df
 

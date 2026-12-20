@@ -94,6 +94,12 @@ To accommodate both specialized Open Access audits and statewide revenue evaluat
    - Exports both **Summary** (`.xlsx` with KPI Summary + styled Admin Summary) and **Detailed List** (`.xlsx`, `.csv`, or `.csv.gz`).
    - Configurable thresholds: `AUTO_EXCEL_MAX_ROWS=100,000`, `AUTO_EXCEL_MAX_CELLS=5,000,000`, `STYLED_EXCEL_MAX_ROWS=10,000`.
    - Multi-threaded native DuckDB `COPY` for `.csv`/`.csv.gz` and tiered styled vs streaming `openpyxl.Workbook(write_only=True)` for `.xlsx` with illegal XML control-character sanitization and SQL `COUNT(*)` parity verification (`[PARITY OK]` / `[PARITY MISMATCH]`).
+5. **Host-Aware DuckDB Resource Sizing, Disk Spilling & Batched Execution (Rule #14.12):**
+   - Runtime detection of RAM (`psutil` with `GlobalMemoryStatusEx` / `/proc/meminfo` / `os.sysconf` fallbacks), CPU cores, and free disk space (`shutil.disk_usage`).
+   - Computes `memory_limit`, `threads`, and `max_temp_directory_size` dynamically with overrides via `DUCKDB_THREADS`, `DUCKDB_MEMORY_LIMIT`, `DUCKDB_TEMP_DIR`, `DUCKDB_MAX_TEMP_SIZE` (and standalone CLI flags).
+   - Enables git-ignored `temp/duckdb_spill` disk spilling, `enable_external_file_cache = false`, `preserve_insertion_order = false`, `union_by_name=true` only on schema-mismatch fallback, and RAM-scaled batched additive aggregation.
+6. **Mandatory Interactive Folder / File Selection & Audit Transparency (Rule #15):**
+   - Both `app.py` and `open_access_analysis_standalone.py` require explicit selection of **both** the Master Data folder and the Division Mapping Excel workbook (zero silent auto-import of hardcoded paths), validate path existence/type/extension, support clean cancellation, and display exact paths, file counts, and sizes before analysis.
 
 ---
 

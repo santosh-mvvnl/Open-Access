@@ -21,10 +21,12 @@ Complies with Universal Agent Rules (global.md):
 """
 
 import argparse
+import ctypes
 import glob
 import math
 import os
 import re
+import shutil
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -52,22 +54,25 @@ import pandas as pd
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-# ----------------- CONFIGURABLE DEFAULTS (ENV-OVERRIDABLE, RULE #9 & #13.9) -----------------
+# ----------------- CONFIGURABLE DEFAULTS (ENV-OVERRIDABLE, RULES #9, #13.9, #14.12, #15) -----------------
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MASTER_DATA_DIR = os.environ.get("OA_MASTER_DATA_DIR", None)
+DEFAULT_MAPPING_PATH = os.environ.get("OA_DIVISION_MAPPING_PATH", None)
 BROWSE_INITIAL_DIR = os.environ.get("OA_BROWSE_INITIAL_DIR", r"D:\Master Data")
-DEFAULT_MAPPING_PATH = os.environ.get(
-    "OA_DIVISION_MAPPING_PATH",
-    r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx",
-)
+MAPPING_BROWSE_INITIAL_DIR = os.environ.get("OA_MAPPING_BROWSE_INITIAL_DIR", r"D:\Division Name Mapping")
 DEFAULT_CACHE_DIR = os.environ.get("OA_CACHE_DIR", os.path.join(SCRIPT_DIR, "data_cache"))
 DEFAULT_OUTPUT_DIR = os.environ.get("OA_OUTPUT_DIR", os.path.join(SCRIPT_DIR, "output"))
+DEFAULT_TEMP_SPILL_DIR = os.environ.get("DUCKDB_TEMP_DIR", os.path.join(SCRIPT_DIR, "temp", "duckdb_spill"))
 
-DUCKDB_THREADS = int(os.environ.get("OA_DUCKDB_THREADS", max(1, os.cpu_count() or 4)))
 PARQUET_COMPRESSION = os.environ.get("OA_PARQUET_COMPRESSION", "ZSTD")
 MIN_ARCHIVE_BYTES = int(os.environ.get("OA_MIN_ARCHIVE_BYTES", 500))
 OA_SUBSTRING = os.environ.get("OA_CONFIG_SUBSTRING", "OA")
 SMART_METER_SUBSTRING = os.environ.get("SMART_METER_SUBSTRING", "MD")
+DUCKDB_MEM_PER_THREAD_BYTES = int(0.75 * (1024 ** 3))
+DUCKDB_MIN_MEMORY_BYTES = 512 * (1024 ** 2)
+DUCKDB_MIN_TEMP_BYTES = 1 * (1024 ** 3)
+DUCKDB_EXPANSION_FACTOR = float(os.environ.get("OA_DUCKDB_EXPANSION_FACTOR", 4.0))
+_RUNTIME_DUCKDB_OVERRIDES: Dict[str, Any] = {}
 
 AUTO_EXCEL_MAX_ROWS = int(os.environ.get("AUTO_EXCEL_MAX_ROWS", 100_000))
 AUTO_EXCEL_MAX_CELLS = int(os.environ.get("AUTO_EXCEL_MAX_CELLS", 5_000_000))
@@ -316,12 +321,144 @@ def convert_load_kw_and_range(load_val: Any, unit_val: Any) -> Tuple[Optional[in
     return kw, rng
 
 
-# ----------------- DUCKDB HELPERS -----------------
+# ----------------- HOST-AWARE DUCKDB RESOURCE SIZING & HELPERS (RULE #14.12) -----------------
+def _format_bytes_duckdb(n: int) -> str:
+    b = max(1, int(n))
+    return f"{max(1, round(b / (1024 ** 3), 2)):g}GiB" if b >= 1024 ** 3 else f"{max(1, int(b // (1024 ** 2)))}MiB"
+
+
+def format_bytes_human(num_bytes: float) -> str:
+    val = max(0.0, float(num_bytes or 0.0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def _parse_size_bytes(size_str: Optional[str]) -> Optional[int]:
+    if not size_str:
+        return None
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|KIB|K|MB|MIB|M|GB|GIB|G|TB|TIB|T)?\s*$", str(size_str), re.IGNORECASE)
+    if not m:
+        return None
+    mult = {"B": 1, "K": 1000, "KB": 1000, "KIB": 1024, "M": 1000 ** 2, "MB": 1000 ** 2, "MIB": 1024 ** 2,
+            "G": 1000 ** 3, "GB": 1000 ** 3, "GIB": 1024 ** 3, "T": 1000 ** 4, "TB": 1000 ** 4, "TIB": 1024 ** 4}.get((m.group(2) or "B").upper(), 1)
+    return int(float(m.group(1)) * mult)
+
+
+def detect_host_resources(temp_dir: Optional[str] = None) -> Dict[str, Any]:
+    cpu_cores = max(1, os.cpu_count() or 2)
+    total_ram, avail_ram = None, None
+    try:
+        import psutil  # type: ignore
+        vm = psutil.virtual_memory()
+        total_ram, avail_ram = int(vm.total), int(vm.available)
+    except Exception:
+        pass
+    if total_ram is None or avail_ram is None:
+        if sys.platform.startswith("win"):
+            try:
+                class _MEM(ctypes.Structure):
+                    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+                st_m = _MEM()
+                st_m.dwLength = ctypes.sizeof(_MEM)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st_m)):
+                    total_ram, avail_ram = int(st_m.ullTotalPhys), int(st_m.ullAvailPhys)
+            except Exception:
+                pass
+        elif os.path.exists("/proc/meminfo"):
+            try:
+                info: Dict[str, int] = {}
+                with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        p = line.split(":")
+                        if len(p) == 2 and p[1].strip().split() and p[1].strip().split()[0].isdigit():
+                            info[p[0].strip()] = int(p[1].strip().split()[0]) * 1024
+                if "MemTotal" in info:
+                    total_ram = info["MemTotal"]
+                    avail_ram = info.get("MemAvailable", info.get("MemFree", total_ram // 2))
+            except Exception:
+                pass
+        elif hasattr(os, "sysconf"):
+            try:
+                ps = os.sysconf("SC_PAGE_SIZE")
+                pp = os.sysconf("SC_PHYS_PAGES")
+                ap = os.sysconf("SC_AVPHYS_PAGES") if "SC_AVPHYS_PAGES" in os.sysconf_names else pp // 2
+                total_ram, avail_ram = int(ps * pp), int(ps * ap)
+            except Exception:
+                pass
+    total_ram = total_ram if (total_ram and total_ram > 0) else 2 * (1024 ** 3)
+    avail_ram = avail_ram if (avail_ram and avail_ram > 0) else max(512 * (1024 ** 2), total_ram // 2)
+    probe = temp_dir or DEFAULT_TEMP_SPILL_DIR
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        free_disk = int(shutil.disk_usage(probe or SCRIPT_DIR).free)
+    except Exception:
+        free_disk = 4 * (1024 ** 3)
+    return {"cpu_cores": cpu_cores, "total_ram_bytes": total_ram, "avail_ram_bytes": avail_ram, "free_disk_bytes": free_disk}
+
+
+def compute_duckdb_limits() -> Dict[str, Any]:
+    td = _RUNTIME_DUCKDB_OVERRIDES.get("temp_dir") or os.environ.get("DUCKDB_TEMP_DIR") or DEFAULT_TEMP_SPILL_DIR
+    os.makedirs(td, exist_ok=True)
+    host = detect_host_resources(td)
+    default_mem = max(DUCKDB_MIN_MEMORY_BYTES, min(int(host["avail_ram_bytes"] * 0.65), int(host["total_ram_bytes"] * 0.50)))
+    mem_ov = _RUNTIME_DUCKDB_OVERRIDES.get("memory_limit") or os.environ.get("DUCKDB_MEMORY_LIMIT")
+    mem_bytes = (_parse_size_bytes(mem_ov) or default_mem) if mem_ov else default_mem
+    mem_str = mem_ov.strip() if mem_ov else _format_bytes_duckdb(mem_bytes)
+    thr_ov = _RUNTIME_DUCKDB_OVERRIDES.get("threads")
+    thr_raw = thr_ov if thr_ov is not None else (os.environ.get("DUCKDB_THREADS") or os.environ.get("OA_DUCKDB_THREADS"))
+    threads = max(1, int(thr_raw)) if (thr_raw is not None and str(thr_raw).strip() != "") else max(1, min(max(1, host["cpu_cores"] // 2), max(1, mem_bytes // DUCKDB_MEM_PER_THREAD_BYTES)))
+    default_tmp = max(DUCKDB_MIN_TEMP_BYTES, int(host["free_disk_bytes"] * 0.50))
+    tmp_ov = _RUNTIME_DUCKDB_OVERRIDES.get("max_temp_size") or os.environ.get("DUCKDB_MAX_TEMP_SIZE")
+    tmp_bytes = (_parse_size_bytes(tmp_ov) or default_tmp) if tmp_ov else default_tmp
+    tmp_str = tmp_ov.strip() if tmp_ov else _format_bytes_duckdb(tmp_bytes)
+    return {"threads": threads, "memory_limit": mem_str, "memory_limit_bytes": mem_bytes, "temp_directory": td, "max_temp_directory_size": tmp_str, "host": host}
+
+
 def create_con() -> duckdb.DuckDBPyConnection:
+    limits = compute_duckdb_limits()
     con = duckdb.connect(database=":memory:")
     con.execute("SET preserve_insertion_order = false;")
-    con.execute(f"SET threads TO {DUCKDB_THREADS};")
+    con.execute("SET enable_external_file_cache = false;")
+    con.execute(f"SET threads TO {int(limits['threads'])};")
+    con.execute(f"SET memory_limit = {_sql_lit(limits['memory_limit'])};")
+    con.execute(f"SET temp_directory = {_sql_lit(limits['temp_directory'].replace(os.sep, '/'))};")
+    con.execute(f"SET max_temp_directory_size = {_sql_lit(limits['max_temp_directory_size'])};")
     return con
+
+
+def _is_schema_mismatch(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(t in msg for t in ("column", "mismatch", "schema", "binder error", "different number of"))
+
+
+def plan_file_batches(file_rows: List[Dict[str, Any]], mem_limit_bytes: Optional[int] = None) -> List[List[str]]:
+    if not file_rows:
+        return []
+    mem_b = mem_limit_bytes or compute_duckdb_limits()["memory_limit_bytes"]
+    budget = max(16 * (1024 ** 2), int((mem_b * 0.35) / max(1.0, DUCKDB_EXPANSION_FACTOR)))
+    batches, cur, cur_b = [], [], 0
+    for r in file_rows:
+        fp = str(r["filepath"])
+        sz = os.path.getsize(fp) if os.path.exists(fp) else 0
+        if cur and (cur_b + sz > budget):
+            batches.append(cur)
+            cur, cur_b = [], 0
+        cur.append(fp)
+        cur_b += sz
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 def _sql_lit(val: str) -> str:
@@ -508,51 +645,92 @@ def load_or_build_parquet(
     if cat.empty:
         raise RuntimeError(f"No valid .csv.gz master archives found in {data_dir}")
 
-    div_map = load_division_mapping(mapping_path)
+    div_map = load_division_mapping(mapping_path) if mapping_path else {}
     frames: List[pd.DataFrame] = []
     oa_pat = f"%{OA_SUBSTRING.upper()}%"
     sm_pat = f"%{SMART_METER_SUBSTRING.upper()}%"
     billed_sql = build_billed_flag_sql("LAST_BILL_DATE", month, year)
 
     for discom, grp in cat.groupby("discom"):
-        flist = grp["filepath"].tolist()
-        print(f"[INGEST] Processing {discom} ({len(flist)} archives)...")
+        file_rows = grp.to_dict("records")
+        batches = plan_file_batches(file_rows)
+        print(f"[INGEST] Processing {discom} ({len(file_rows)} archives across {len(batches)} RAM-scaled batch(es))...")
         con = create_con()
         try:
             if mode == "oa":
-                df_d = con.execute(
+                q_oa = (
                     "SELECT * FROM read_csv_auto(?, all_varchar=true) "
-                    "WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?",
-                    [flist, oa_pat],
-                ).df()
-                if not df_d.empty:
-                    frames.append(df_d)
+                    "WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?"
+                )
+                for batch in batches:
+                    try:
+                        df_d = con.execute(q_oa, [batch, oa_pat]).df()
+                    except Exception as e:
+                        if _is_schema_mismatch(e):
+                            df_d = con.execute(
+                                "SELECT * FROM read_csv_auto(?, all_varchar=true, union_by_name=true) "
+                                "WHERE UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ?",
+                                [batch, oa_pat],
+                            ).df()
+                        else:
+                            raise
+                    if not df_d.empty:
+                        frames.append(df_d)
             else:
-                cols = [str(r[0]).upper() for r in con.execute("DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true) LIMIT 0", [flist[0]]).fetchall()]
-                sm_col = next((c for c in ("CMPRESYS_CODE", "CMPRESYS_CD", "PRESYS_CD") if c in cols), None)
-                sm_expr = f"CASE WHEN UPPER(COALESCE({_sql_ident(sm_col)}, '')) LIKE ? THEN 1 ELSE 0 END" if sm_col else "0"
-                params = [oa_pat] + ([sm_pat] if sm_col else []) + [flist]
-                df_d = con.execute(
-                    f"""
-                    SELECT
-                        DIV_CODE,
-                        COUNT(*) AS total_consumers,
-                        SUM(CASE WHEN {billed_sql} THEN 1 ELSE 0 END) AS billed_consumers,
-                        SUM(COALESCE(TRY_CAST(CONSUMPTION_CURR_MNTH AS DOUBLE), 0.0)) AS sold_units_kwh,
-                        SUM(COALESCE(TRY_CAST(CURRENT_ASSESSMENT AS DOUBLE), 0.0)) AS current_assessment,
-                        SUM(COALESCE(TRY_CAST(CA_EX_SUBS AS DOUBLE), 0.0)) AS ca_ex_subs,
-                        SUM(CASE WHEN COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0) > 0 THEN 1 ELSE 0 END) AS payment_count,
-                        SUM(COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0)) AS payment_amount,
-                        SUM(COALESCE(TRY_CAST(TOTAL_OUTSTANDING AS DOUBLE), 0.0)) AS total_outstanding,
-                        SUM(CASE WHEN UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ? THEN 1 ELSE 0 END) AS oa_consumers,
-                        SUM({sm_expr}) AS smart_meter_consumers
-                    FROM read_csv_auto(?, all_varchar=true)
-                    GROUP BY DIV_CODE
-                    """,
-                    params,
-                ).df()
-                df_d["DISCOM"] = discom
-                frames.append(df_d)
+                partials: List[pd.DataFrame] = []
+                for batch in batches:
+                    cols = [str(r[0]).upper() for r in con.execute("DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true) LIMIT 0", [batch[0]]).fetchall()]
+                    sm_col = next((c for c in ("CMPRESYS_CODE", "CMPRESYS_CD", "PRESYS_CD") if c in cols), None)
+                    sm_expr = f"CASE WHEN UPPER(COALESCE({_sql_ident(sm_col)}, '')) LIKE ? THEN 1 ELSE 0 END" if sm_col else "0"
+                    params = [oa_pat] + ([sm_pat] if sm_col else []) + [batch]
+
+                    def _sql(use_union: bool = False) -> str:
+                        u_cl = ", union_by_name=true" if use_union else ""
+                        return f"""
+                            SELECT
+                                DIV_CODE,
+                                COUNT(*) AS total_consumers,
+                                CAST(SUM(CASE WHEN {billed_sql} THEN 1 ELSE 0 END) AS BIGINT) AS billed_consumers,
+                                SUM(COALESCE(TRY_CAST(CONSUMPTION_CURR_MNTH AS DOUBLE), 0.0)) AS sold_units_kwh,
+                                SUM(COALESCE(TRY_CAST(CURRENT_ASSESSMENT AS DOUBLE), 0.0)) AS current_assessment,
+                                SUM(COALESCE(TRY_CAST(CA_EX_SUBS AS DOUBLE), 0.0)) AS ca_ex_subs,
+                                CAST(SUM(CASE WHEN COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0) > 0 THEN 1 ELSE 0 END) AS BIGINT) AS payment_count,
+                                SUM(COALESCE(TRY_CAST(TOTAL_PAY_AMT AS DOUBLE), 0.0)) AS payment_amount,
+                                SUM(COALESCE(TRY_CAST(TOTAL_OUTSTANDING AS DOUBLE), 0.0)) AS total_outstanding,
+                                CAST(SUM(CASE WHEN UPPER(COALESCE(MTR_CONFIG_TY_CD, '')) LIKE ? THEN 1 ELSE 0 END) AS BIGINT) AS oa_consumers,
+                                CAST(SUM({sm_expr}) AS BIGINT) AS smart_meter_consumers
+                            FROM read_csv_auto(?, all_varchar=true{u_cl})
+                            GROUP BY DIV_CODE
+                        """
+
+                    try:
+                        p_df = con.execute(_sql(False), params).df()
+                    except Exception as e:
+                        if _is_schema_mismatch(e):
+                            p_df = con.execute(_sql(True), params).df()
+                        else:
+                            raise
+                    if not p_df.empty:
+                        partials.append(p_df)
+                if partials:
+                    if len(partials) == 1:
+                        df_d = partials[0].copy()
+                    else:
+                        con.register("_bp", pd.concat(partials, ignore_index=True))
+                        df_d = con.execute("""
+                            SELECT DIV_CODE,
+                                   CAST(SUM(total_consumers) AS BIGINT) AS total_consumers,
+                                   CAST(SUM(billed_consumers) AS BIGINT) AS billed_consumers,
+                                   SUM(sold_units_kwh) AS sold_units_kwh, SUM(current_assessment) AS current_assessment,
+                                   SUM(ca_ex_subs) AS ca_ex_subs,
+                                   CAST(SUM(payment_count) AS BIGINT) AS payment_count,
+                                   SUM(payment_amount) AS payment_amount, SUM(total_outstanding) AS total_outstanding,
+                                   CAST(SUM(oa_consumers) AS BIGINT) AS oa_consumers,
+                                   CAST(SUM(smart_meter_consumers) AS BIGINT) AS smart_meter_consumers
+                            FROM _bp GROUP BY DIV_CODE ORDER BY DIV_CODE
+                        """).df()
+                    df_d["DISCOM"] = discom
+                    frames.append(df_d)
         finally:
             con.close()
 
@@ -987,6 +1165,51 @@ def prompt_for_master_data_dir(initial_dir: str = BROWSE_INITIAL_DIR, use_gui: b
         print(f"[WARN] Directory not found: {norm}. Please try again.")
 
 
+def prompt_for_mapping_file(initial_dir: str = MAPPING_BROWSE_INITIAL_DIR, use_gui: bool = True) -> Optional[str]:
+    """Interactively prompts the user to select the Division Mapping Excel workbook (Rule #15)."""
+    if use_gui and sys.stdin and sys.stdin.isatty():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            start_dir = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else os.path.expanduser("~")
+            print("[PROMPT] Opening file picker dialog to select Division Mapping workbook (.xlsx)...")
+            selected = filedialog.askopenfilename(
+                initialdir=start_dir,
+                title="Select UPPCL Division Code Mapping Workbook",
+                filetypes=[("Excel Workbooks", "*.xlsx *.xls *.xlsm"), ("All Files", "*.*")],
+            )
+            root.destroy()
+            if selected:
+                return os.path.normpath(selected)
+            print("[INFO] File picker cancelled; enter path below or type 'q' to quit.")
+        except Exception as e:
+            print(f"[INFO] GUI file picker unavailable ({e}); falling back to CMD prompt.")
+
+    while True:
+        try:
+            raw = input("Enter Division Mapping Excel path (.xlsx) or 'q' to quit: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        cleaned = raw.strip('"').strip("'").strip()
+        if not cleaned:
+            print("[WARN] Mapping file path cannot be empty.")
+            continue
+        if cleaned.lower() in ("q", "quit", "exit"):
+            return None
+        norm = os.path.normpath(cleaned)
+        if not os.path.isfile(norm):
+            print(f"[WARN] File not found: {norm}. Please try again.")
+            continue
+        if os.path.splitext(norm)[1].lower() not in (".xlsx", ".xls", ".xlsm"):
+            print("[WARN] Expected an Excel workbook (.xlsx / .xls / .xlsm). Please try again.")
+            continue
+        return norm
+
+
 def prompt_for_mode() -> str:
     """Interactively asks user to choose OA Register vs Full Statewide Summary (default: oa)."""
     try:
@@ -1002,8 +1225,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="Standalone Open Access & Billing Revenue Analysis (DuckDB + Tiered Excel/CSV Exports)"
     )
     parser.add_argument("--data-dir", default=DEFAULT_MASTER_DATA_DIR, help="Path to monthly master data folder (if omitted, prompts interactively)")
-    parser.add_argument("--no-gui", action="store_true", help="Skip tkinter folder picker and use CMD text prompt when --data-dir is omitted")
-    parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_PATH, help="Path to UPPCL Division Code Mapping.xlsx")
+    parser.add_argument("--no-gui", action="store_true", help="Skip tkinter dialogs and use CMD text prompts when paths are omitted")
+    parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_PATH, help="Path to UPPCL Division Code Mapping.xlsx (if omitted and scanning source, prompts interactively)")
+    parser.add_argument("--duckdb-threads", type=int, default=None, help="Override DuckDB thread count (env: DUCKDB_THREADS)")
+    parser.add_argument("--duckdb-memory-limit", default=None, help="Override DuckDB memory_limit, e.g. 4GiB (env: DUCKDB_MEMORY_LIMIT)")
+    parser.add_argument("--duckdb-temp-dir", default=None, help="Override DuckDB disk-spill temp directory (env: DUCKDB_TEMP_DIR)")
+    parser.add_argument("--duckdb-max-temp-size", default=None, help="Override DuckDB max_temp_directory_size, e.g. 20GiB (env: DUCKDB_MAX_TEMP_SIZE)")
     parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Directory for ZSTD Parquet caches")
     parser.add_argument("--parquet", default=None, help="Optional explicit Parquet file (bypasses source directory scan)")
     parser.add_argument("--mode", choices=["oa", "full"], default=None, help="Dataset mode: oa (Open Access register) or full (statewide division summary)")
@@ -1034,11 +1261,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     t_total = time.perf_counter()
 
+    _RUNTIME_DUCKDB_OVERRIDES.clear()
+    if args.duckdb_threads is not None:
+        _RUNTIME_DUCKDB_OVERRIDES["threads"] = args.duckdb_threads
+    if args.duckdb_memory_limit:
+        _RUNTIME_DUCKDB_OVERRIDES["memory_limit"] = args.duckdb_memory_limit
+    if args.duckdb_temp_dir:
+        _RUNTIME_DUCKDB_OVERRIDES["temp_dir"] = args.duckdb_temp_dir
+    if args.duckdb_max_temp_size:
+        _RUNTIME_DUCKDB_OVERRIDES["max_temp_size"] = args.duckdb_max_temp_size
+
     print("=" * 78)
     print("OPEN ACCESS & BILLING REVENUE ANALYSIS — STANDALONE DUCKDB RUNNER")
     print("=" * 78)
 
-    # Ask user to select master data folder if neither --data-dir nor --parquet was passed
+    # Rule #15: Prompt for Master Data folder if neither --data-dir nor --parquet was passed
     if not args.data_dir and not args.parquet:
         selected_dir = prompt_for_master_data_dir(
             initial_dir=BROWSE_INITIAL_DIR,
@@ -1049,6 +1286,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         args.data_dir = selected_dir
 
+    # Rule #15: Prompt for Division Mapping workbook when scanning source archives without --mapping-file
+    if not args.parquet and not args.mapping_file:
+        selected_map = prompt_for_mapping_file(
+            initial_dir=MAPPING_BROWSE_INITIAL_DIR,
+            use_gui=(not args.no_gui),
+        )
+        if not selected_map:
+            print("[CANCELLED] No Division Mapping workbook selected. Exiting.")
+            return 0
+        args.mapping_file = selected_map
+
     # Ask for mode interactively only when user had to select the folder and didn't pass --mode
     if args.mode is None:
         if sys.stdin and sys.stdin.isatty() and not args.parquet:
@@ -1056,6 +1304,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             args.mode = "oa"
 
+    # Rule #14.12 & #15: Print host-aware DuckDB resource limits & full import audit transparency
+    limits = compute_duckdb_limits()
     period_src = args.data_dir if args.data_dir else os.path.basename(args.parquet or "")
     period = parse_folder_period(period_src)
     month = f"{int(args.month):02d}" if args.month else period["month"]
@@ -1064,6 +1314,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     period_tag = f"{month}{year}"
 
     print(f"Master Source: {args.parquet if args.parquet else args.data_dir}")
+    if args.parquet and os.path.exists(args.parquet):
+        print(f"  Audit Info : 1 Parquet file | {format_bytes_human(os.path.getsize(args.parquet))}")
+    elif args.data_dir and os.path.isdir(args.data_dir):
+        _cat = discover_master_files(args.data_dir)
+        _tot_b = sum(os.path.getsize(fp) for fp in _cat["filepath"] if os.path.exists(fp)) if not _cat.empty else 0
+        print(f"  Audit Info : {format_in(len(_cat))} valid .csv.gz files | {format_bytes_human(_tot_b)}")
+    if args.mapping_file and os.path.isfile(args.mapping_file):
+        print(f"Mapping File : {args.mapping_file} ({format_bytes_human(os.path.getsize(args.mapping_file))})")
+    print(f"DuckDB Limits: RAM={limits['memory_limit']} | Threads={limits['threads']} | Spill={limits['max_temp_directory_size']} | ExtCache=OFF")
+    print(f"Temp SpillDir: {limits['temp_directory']}")
     print(f"Period       : {period_display}")
     print(f"Mode         : {args.mode.upper()}")
     print(f"Admin Level  : {args.admin_level.upper()} (subtotals={'ON' if not args.no_subtotals else 'OFF'})")
